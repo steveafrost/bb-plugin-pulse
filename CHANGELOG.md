@@ -2,6 +2,11 @@
 
 Notable changes to Pulse, newest first. Source releases are tagged `vX.Y.Z`.
 
+## 0.1.30
+
+- Deduplicate scheduled runs and startup catch-up so BB 0.51 overdue schedule firing does not race or run the same tick twice.
+- Yield overdue Hourly runs while a Daily or Weekly run is already in flight.
+
 ## 0.1.29
 
 - Copy custom legacy model settings to the picker on first start. Keep any saved picker selection.
