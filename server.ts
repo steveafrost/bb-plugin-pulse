@@ -867,10 +867,24 @@ export default async function plugin(bb: BbPluginApi) {
    * the same window and more), or one is still in flight. Two full runs on one window re-edit each
    * other's items and double the quota; this applies to existing configs, not just the defaults.
    */
+  /**
+   * BB 0.51 and newer fire an overdue schedule tick once on load or wake, while catchUp handles
+   * missed ticks on older BB versions. Single-flight automated runs per schedule and track the
+   * latest handled cron tick so schedule and catch-up never race or fire twice for one tick.
+   */
+  const scheduledInFlight = new Map<RunName, Promise<void>>();
+  const handledTick = new Map<RunName, string>();
+  const latestTickIso = (run: RunName, now: number): string | null => {
+    const cron = loadedCron[run];
+    if (!cron) return null;
+    return prevCronRun(cron, new Date(now + 1000))?.toISOString() ?? null;
+  };
+
   const hourlyYields = async (now: number): Promise<string | null> => {
     for (const other of ["daily", "weekly"] as const) {
       const cron = loadedCron[other];
       if (!cron || config.cron[other] !== cron || registered.get(other) || (await isPaused(other))) continue;
+      if (scheduledInFlight.has(other)) return `the ${RUN_LABEL[other]} run is still in progress`;
       const prev = prevCronRun(cron, new Date(now + 1000));
       const next = nextCronRun(cron, new Date(now));
       if ((prev && now - prev.getTime() <= COLLIDE_MS) || (next && next.getTime() - now <= COLLIDE_MS)) return `the ${RUN_LABEL[other]} run is scheduled within 45 minutes`;
@@ -880,12 +894,37 @@ export default async function plugin(bb: BbPluginApi) {
     return null;
   };
 
-  const scheduledRun = async (run: RunName, trigger: "schedule" | "catch-up") => {
-    if (run === "hourly") {
-      const reason = await hourlyYields(Date.now());
-      if (reason) { bb.log.info(`hourly run skipped: ${reason}`); return; }
+  const scheduledRun = (run: RunName, trigger: "schedule" | "catch-up", tickIso?: string | null): Promise<void> => {
+    const active = scheduledInFlight.get(run);
+    if (active) {
+      bb.log.info(`${trigger} ${run} run skipped: a scheduled run is already in progress`);
+      return active.catch(() => undefined);
     }
-    await startRun(run, trigger);
+    const tick = tickIso ?? latestTickIso(run, Date.now());
+    if (tick && handledTick.get(run) === tick) {
+      bb.log.info(`${trigger} ${run} run skipped: tick ${tick} was already handled`);
+      return Promise.resolve();
+    }
+    const work = (async () => {
+      if (trigger === "schedule" && tick) {
+        const list = await dispatches(run);
+        if (list.some((d) => d.trigger === "catch-up" && d.at >= tick)) {
+          handledTick.set(run, tick);
+          bb.log.info(`schedule ${run} run skipped: tick ${tick} was already caught up`);
+          return;
+        }
+      }
+      if (tick) handledTick.set(run, tick);
+      if (run === "hourly") {
+        const reason = await hourlyYields(Date.now());
+        if (reason) { bb.log.info(`hourly run skipped: ${reason}`); return; }
+      }
+      await startRun(run, trigger);
+    })();
+    scheduledInFlight.set(run, work);
+    return work.finally(() => {
+      if (scheduledInFlight.get(run) === work) scheduledInFlight.delete(run);
+    });
   };
 
   for (const run of RUN_NAMES) {
@@ -914,10 +953,10 @@ export default async function plugin(bb: BbPluginApi) {
   }
 
   /**
-   * bb sets each schedule's next run to the next *future* tick on every load, so a tick that came
-   * due while bb was quit or Pulse was reloading is lost (for Weekly, a whole week). On load, run
-   * any enabled schedule whose latest tick in the last day has no dispatch and no logged run.
-   * A fresh install (no dispatch, no run yet) has missed nothing.
+   * Older BB versions skip missed ticks on load, while BB 0.51 and newer run an overdue schedule
+   * tick once on load or wake. On load, catch up any enabled schedule whose latest tick in the last
+   * day has no dispatch and no logged run, while sharing single-flight and tick deduplication with
+   * bb.background.schedule. A fresh install (no dispatch, no run yet) has missed nothing.
    */
   /** The cron each run had at the previous load: a tick under a different schedule was never due. */
   const previousCron = new Map<RunName, string | undefined>();
@@ -933,16 +972,18 @@ export default async function plugin(bb: BbPluginApi) {
       if (previousCron.get(run) !== cron) continue; // first load with this schedule (or of 0.1.15)
       const tick = prevCronRun(cron, new Date(now));
       if (!tick || now - tick.getTime() > CATCH_UP_WINDOW_MS || now - tick.getTime() < CATCH_UP_GRACE_MS) continue;
+      const tickIso = tick.toISOString();
+      if (scheduledInFlight.has(run) || handledTick.get(run) === tickIso) continue;
       // An Hourly tick that yielded to a Daily or Weekly run at the time was skipped on purpose.
       if (run === "hourly" && (await hourlyYields(tick.getTime()))) continue;
       const last = lastRunOf(run);
       const sent = (await dispatches(run)).at(-1);
       if (!last && !sent) continue;
-      const tickIso = tick.toISOString();
       if ((last && last.finishedAt >= tickIso) || (sent && sent.at >= tickIso)) continue;
+      if (scheduledInFlight.has(run) || handledTick.get(run) === tickIso) continue;
       bb.log.info(`${run} run due ${tickIso} was missed while Pulse was not loaded; catching up`);
       try {
-        await scheduledRun(run, "catch-up");
+        await scheduledRun(run, "catch-up", tickIso);
       } catch (error) {
         bb.log.warn(`catch-up ${run} run failed: ${message(error)}`);
         await recordFailure(run, { at: new Date().toISOString(), error: message(error), threadId: null }).catch(() => undefined);

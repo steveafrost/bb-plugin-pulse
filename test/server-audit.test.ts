@@ -575,3 +575,130 @@ test("review: a queued row waiting on an offline host is left to bb, not replace
   assert.equal(f.count("threads.spawn"), 0);
   assert.deepEqual(f.queues.get("thr_wait")!.map((r) => r.id), ["q1"]);
 });
+
+// ---- BB 0.51: overdue schedule firing must not race or double-fire with startup catchUp() ----
+test("bb 0.51: concurrent overdue schedule and startup catch-up send only once on an idle thread", async () => {
+  const cron = cronAt(-10);
+  const f = fakeBb({
+    settings: { dailyCron: cron, hourlyCron: "", weeklyCron: "" },
+    kv: { "cron:daily": cron },
+    overrides: {
+      "threads.get": async ({ threadId }: { threadId: string }) => {
+        await new Promise((r) => setTimeout(r, 15));
+        return { ...f.thread(threadId), queuedMessageCount: f.queues.get(threadId)?.length ?? 0 };
+      },
+    },
+  });
+  await plugin(f.bb as never);
+  f.kv.set("thread:daily", "thr_daily");
+  f.kv.set("dispatches:daily", [{ at: new Date(Date.now() - 24 * 60 * MIN + 5 * MIN).toISOString(), threadId: "thr_daily", trigger: "schedule" }]);
+  await Promise.all([f.tick("daily"), f.startServices()]);
+  assert.deepEqual(f.sends(), ["thr_daily"]);
+  assert.equal((await f.automation("daily")).failure, null);
+});
+
+test("bb 0.51: concurrent overdue schedule and startup catch-up spawn once without an already-creating error", async () => {
+  const cron = cronAt(-10);
+  let spawned = 0;
+  const f = fakeBb({
+    settings: { dailyCron: cron, hourlyCron: "", weeklyCron: "" },
+    kv: { "cron:daily": cron },
+    threads: { thr_err: { status: "error" } },
+    overrides: {
+      "threads.spawn": async () => {
+        await new Promise((r) => setTimeout(r, 15));
+        const id = `thr_fresh${++spawned}`;
+        f.thread(id);
+        return { id };
+      },
+    },
+  });
+  await plugin(f.bb as never);
+  f.kv.set("thread:daily", "thr_err");
+  f.kv.set("dispatches:daily", [{ at: new Date(Date.now() - 24 * 60 * MIN + 5 * MIN).toISOString(), threadId: "thr_err", trigger: "schedule" }]);
+  await Promise.all([f.tick("daily"), f.startServices()]);
+  assert.equal(f.count("threads.spawn"), 1);
+  assert.equal(f.count("threads.send"), 0);
+  assert.equal((await f.automation("daily")).failure, null);
+});
+
+test("bb 0.51: overdue schedule skips when startup catch-up already covered the same tick", async () => {
+  const cron = cronAt(-10);
+  const f = fakeBb({ settings: { dailyCron: cron, hourlyCron: "", weeklyCron: "" }, kv: { "cron:daily": cron } });
+  await plugin(f.bb as never);
+  f.kv.set("thread:daily", "thr_daily");
+  f.kv.set("dispatches:daily", [{ at: new Date(Date.now() - 24 * 60 * MIN + 5 * MIN).toISOString(), threadId: "thr_daily", trigger: "schedule" }]);
+  await f.startServices();
+  assert.deepEqual(f.sends(), ["thr_daily"]);
+  await f.tick("daily");
+  assert.deepEqual(f.sends(), ["thr_daily"], "the overdue schedule tick does not run a second time");
+});
+
+test("bb 0.51: overdue schedule skips across a reload when a persisted catch-up dispatch covered the tick", async () => {
+  const cron = cronAt(-10);
+  const f = fakeBb({ settings: { dailyCron: cron, hourlyCron: "", weeklyCron: "" }, kv: { "cron:daily": cron } });
+  await plugin(f.bb as never);
+  f.kv.set("thread:daily", "thr_daily");
+  f.kv.set("dispatches:daily", [
+    { at: new Date(Date.now() - 5 * MIN).toISOString(), threadId: "thr_daily", trigger: "catch-up" },
+    { at: new Date(Date.now() - 2 * MIN).toISOString(), threadId: "thr_daily", trigger: "manual" },
+  ]);
+  await f.tick("daily");
+  assert.equal(f.count("threads.send"), 0);
+});
+
+test("bb 0.51: startup catch-up does not immediately retry a tick that the overdue schedule just attempted", async () => {
+  const cron = cronAt(-10);
+  const f = fakeBb({
+    settings: { dailyCron: cron, hourlyCron: "", weeklyCron: "" },
+    kv: { "cron:daily": cron },
+    overrides: { "threads.send": () => { throw new Error("provider unavailable"); } },
+  });
+  await plugin(f.bb as never);
+  f.kv.set("thread:daily", "thr_daily");
+  f.kv.set("dispatches:daily", [{ at: new Date(Date.now() - 24 * 60 * MIN + 5 * MIN).toISOString(), threadId: "thr_daily", trigger: "schedule" }]);
+  await assert.rejects(f.tick("daily"), /provider unavailable/);
+  await f.startServices();
+  assert.equal(f.count("threads.send"), 1);
+});
+
+test("bb 0.51: an overdue Hourly tick yields when an overdue Daily tick is already in flight", async () => {
+  const daily = cronAt(-60);
+  const hourly = cronAt(-120);
+  let dailyGateResolve!: () => void;
+  const dailyGate = new Promise<void>((resolve) => { dailyGateResolve = resolve; });
+  let markDailyStarted!: () => void;
+  const dailyRunning = new Promise<void>((resolve) => { markDailyStarted = resolve; });
+  const f = fakeBb({
+    settings: { dailyCron: daily, hourlyCron: hourly, weeklyCron: "" },
+    overrides: {
+      "threads.get": async ({ threadId }: { threadId: string }) => {
+        if (threadId === "thr_d") {
+          markDailyStarted();
+          await dailyGate;
+        }
+        return { ...f.thread(threadId), queuedMessageCount: f.queues.get(threadId)?.length ?? 0 };
+      },
+    },
+  });
+  await plugin(f.bb as never);
+  f.kv.set("thread:daily", "thr_d");
+  f.kv.set("thread:hourly", "thr_h");
+  const dailyRun = f.tick("daily");
+  await dailyRunning;
+  await f.tick("hourly");
+  dailyGateResolve();
+  await dailyRun;
+  assert.deepEqual(f.sends(), ["thr_d"]);
+  assert.ok(f.infos.some((m) => /hourly run skipped: the Daily run is still in progress/.test(m)));
+});
+
+test("bb 0.51: a normal schedule tick still runs after an older catch-up dispatch from a prior tick", async () => {
+  const cron = cronAt(-10);
+  const f = fakeBb({ settings: { dailyCron: cron, hourlyCron: "", weeklyCron: "" }, kv: { "cron:daily": cron } });
+  await plugin(f.bb as never);
+  f.kv.set("thread:daily", "thr_daily");
+  f.kv.set("dispatches:daily", [{ at: new Date(Date.now() - 20 * 60 * MIN).toISOString(), threadId: "thr_daily", trigger: "catch-up" }]);
+  await f.tick("daily");
+  assert.deepEqual(f.sends(), ["thr_daily"]);
+});
