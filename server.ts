@@ -872,7 +872,7 @@ export default async function plugin(bb: BbPluginApi) {
    * missed ticks on older BB versions. Single-flight automated runs per schedule and track the
    * latest handled cron tick so schedule and catch-up never race or fire twice for one tick.
    */
-  const scheduledInFlight = new Map<RunName, Promise<void>>();
+  const scheduledInFlight = new Map<RunName, { done: Promise<void>; willRun: Promise<boolean> }>();
   const handledTick = new Map<RunName, string>();
   const latestTickIso = (run: RunName, now: number): string | null => {
     const cron = loadedCron[run];
@@ -884,7 +884,8 @@ export default async function plugin(bb: BbPluginApi) {
     for (const other of ["daily", "weekly"] as const) {
       const cron = loadedCron[other];
       if (!cron || config.cron[other] !== cron || registered.get(other) || (await isPaused(other))) continue;
-      if (scheduledInFlight.has(other)) return `the ${RUN_LABEL[other]} run is still in progress`;
+      const active = scheduledInFlight.get(other);
+      if (active && (await active.willRun)) return `the ${RUN_LABEL[other]} run is still in progress`;
       const prev = prevCronRun(cron, new Date(now + 1000));
       const next = nextCronRun(cron, new Date(now));
       if ((prev && now - prev.getTime() <= COLLIDE_MS) || (next && next.getTime() - now <= COLLIDE_MS)) return `the ${RUN_LABEL[other]} run is scheduled within 45 minutes`;
@@ -898,32 +899,41 @@ export default async function plugin(bb: BbPluginApi) {
     const active = scheduledInFlight.get(run);
     if (active) {
       bb.log.info(`${trigger} ${run} run skipped: a scheduled run is already in progress`);
-      return active.catch(() => undefined);
+      return active.done.catch(() => undefined);
     }
     const tick = tickIso ?? latestTickIso(run, Date.now());
     if (tick && handledTick.get(run) === tick) {
       bb.log.info(`${trigger} ${run} run skipped: tick ${tick} was already handled`);
       return Promise.resolve();
     }
+    let decideWillRun!: (runs: boolean) => void;
+    const willRun = new Promise<boolean>((resolve) => { decideWillRun = resolve; });
     const work = (async () => {
-      if (trigger === "schedule" && tick) {
-        const list = await dispatches(run);
-        if (list.some((d) => d.trigger === "catch-up" && d.at >= tick)) {
-          handledTick.set(run, tick);
-          bb.log.info(`schedule ${run} run skipped: tick ${tick} was already caught up`);
-          return;
+      try {
+        if (trigger === "schedule" && tick) {
+          const list = await dispatches(run);
+          if (list.some((d) => d.trigger === "catch-up" && d.at >= tick)) {
+            handledTick.set(run, tick);
+            decideWillRun(false);
+            bb.log.info(`schedule ${run} run skipped: tick ${tick} was already caught up`);
+            return;
+          }
         }
+        if (tick) handledTick.set(run, tick);
+        if (run === "hourly") {
+          const reason = await hourlyYields(Date.now());
+          if (reason) { decideWillRun(false); bb.log.info(`hourly run skipped: ${reason}`); return; }
+        }
+        decideWillRun(true);
+        await startRun(run, trigger);
+      } finally {
+        decideWillRun(false);
       }
-      if (tick) handledTick.set(run, tick);
-      if (run === "hourly") {
-        const reason = await hourlyYields(Date.now());
-        if (reason) { bb.log.info(`hourly run skipped: ${reason}`); return; }
-      }
-      await startRun(run, trigger);
     })();
-    scheduledInFlight.set(run, work);
+    const entry = { done: work, willRun };
+    scheduledInFlight.set(run, entry);
     return work.finally(() => {
-      if (scheduledInFlight.get(run) === work) scheduledInFlight.delete(run);
+      if (scheduledInFlight.get(run) === entry) scheduledInFlight.delete(run);
     });
   };
 
