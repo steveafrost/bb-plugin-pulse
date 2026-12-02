@@ -702,3 +702,73 @@ test("bb 0.51: a normal schedule tick still runs after an older catch-up dispatc
   await f.tick("daily");
   assert.deepEqual(f.sends(), ["thr_daily"]);
 });
+
+test("bb 0.51: a dedup-only Daily callback does not suppress a concurrent overdue Hourly run", async () => {
+  const daily = cronAt(-95);
+  const hourly = cronAt(-5);
+  const f = fakeBb({ settings: { dailyCron: daily, hourlyCron: hourly, weeklyCron: "" }, kv: { "cron:daily": daily, "cron:hourly": hourly } });
+  await plugin(f.bb as never);
+  f.kv.set("thread:daily", "thr_d");
+  f.kv.set("thread:hourly", "thr_h");
+  const caughtUpAt = new Date(Date.now() - 65 * MIN).toISOString();
+  f.kv.set("dispatches:daily", [{ at: caughtUpAt, threadId: "thr_d", trigger: "catch-up" }]);
+  store.logRun({ run: "daily", summary: "ok", started: caughtUpAt, thread: "thr_d" }, f.home);
+
+  let markDailyChecking!: () => void;
+  const dailyChecking = new Promise<void>((resolve) => { markDailyChecking = resolve; });
+  let releaseDailyCheck!: () => void;
+  const dailyCheckGate = new Promise<void>((resolve) => { releaseDailyCheck = resolve; });
+  const kvGet = f.bb.storage.kv.get;
+  let heldOnce = false;
+  f.bb.storage.kv.get = async (key: string) => {
+    if (key === "dispatches:daily" && !heldOnce) {
+      heldOnce = true;
+      markDailyChecking();
+      await dailyCheckGate;
+    }
+    return kvGet(key);
+  };
+
+  const dailyRun = f.tick("daily");
+  await dailyChecking;
+  const hourlyRun = f.tick("hourly");
+  await settle();
+  releaseDailyCheck();
+  await Promise.all([dailyRun, hourlyRun]);
+  assert.deepEqual(f.sends(), ["thr_h"]);
+  assert.ok(f.infos.some((m) => /schedule daily run skipped: tick .* was already caught up/.test(m)));
+  assert.ok(!f.infos.some((m) => /hourly run skipped/.test(m)));
+});
+
+test("bb 0.51: an overdue Hourly run still yields when a concurrent Daily callback proceeds past dedup", async () => {
+  const daily = cronAt(-95);
+  const hourly = cronAt(-5);
+  const f = fakeBb({ settings: { dailyCron: daily, hourlyCron: hourly, weeklyCron: "" }, kv: { "cron:daily": daily, "cron:hourly": hourly } });
+  await plugin(f.bb as never);
+  f.kv.set("thread:daily", "thr_d");
+  f.kv.set("thread:hourly", "thr_h");
+
+  let markDailyChecking!: () => void;
+  const dailyChecking = new Promise<void>((resolve) => { markDailyChecking = resolve; });
+  let releaseDailyCheck!: () => void;
+  const dailyCheckGate = new Promise<void>((resolve) => { releaseDailyCheck = resolve; });
+  const kvGet = f.bb.storage.kv.get;
+  let heldOnce = false;
+  f.bb.storage.kv.get = async (key: string) => {
+    if (key === "dispatches:daily" && !heldOnce) {
+      heldOnce = true;
+      markDailyChecking();
+      await dailyCheckGate;
+    }
+    return kvGet(key);
+  };
+
+  const dailyRun = f.tick("daily");
+  await dailyChecking;
+  const hourlyRun = f.tick("hourly");
+  await settle();
+  releaseDailyCheck();
+  await Promise.all([dailyRun, hourlyRun]);
+  assert.deepEqual(f.sends(), ["thr_d"]);
+  assert.ok(f.infos.some((m) => /hourly run skipped: the Daily run is still in progress/.test(m)));
+});
