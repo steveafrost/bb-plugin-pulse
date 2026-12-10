@@ -23,7 +23,11 @@ export function parseSkillRules(text: string, warn: (msg: string) => void = () =
   for (const raw of text.split("\n")) {
     const line = raw.trim();
     if (!line || line.startsWith("#")) continue;
-    const [name, why, pattern] = line.split("|").map((s) => s.trim());
+    // Only the first two `|` separate fields: the regex itself may hold alternations.
+    const [rawName, rawWhy, ...rest] = line.split("|");
+    const name = rawName?.trim();
+    const why = rawWhy?.trim();
+    const pattern = rest.join("|").trim();
     if (!name || !pattern || !/^[\w.-]+$/.test(name)) { warn(`skill rule ignored: ${line.slice(0, 80)}`); continue; }
     if (pattern === "*") { rules.push({ name, why: why ?? "", match: (i) => i.kind !== "fyi" }); continue; }
     try {

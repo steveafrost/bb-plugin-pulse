@@ -18,9 +18,14 @@ let revision = 0;
 function snapshot(items = [baseItem], suggestions = "missing", integrationEnabled = true, caps?: { tasksAvailable?: boolean; tasksPluginEnabled?: boolean }) {
   return { home: "/tmp", generatedAt: new Date(Date.now() + ++revision * 1000).toISOString(), lastViewedAt: null, items, lastRuns: {}, recentRuns: [], tasksAvailable: integrationEnabled && (caps?.tasksAvailable ?? true), tasksPluginEnabled: integrationEnabled && (caps?.tasksPluginEnabled ?? true), taskIntegrationEnabled: integrationEnabled, taskSuggestions: suggestions, automations: [], missedRuns: [], parentThreadId: null };
 }
-async function mount(options: { items?: any[]; suggestions?: string; create?: () => Promise<unknown>; recommend?: () => unknown; search?: (input: { search: string; cursor?: string; statuses?: ("todo" | "backlog" | "done")[] }) => unknown; link?: () => unknown; integrationEnabled?: boolean; tasksAvailable?: boolean; tasksPluginEnabled?: boolean } = {}) {
-  let current = snapshot(options.items, options.suggestions, options.integrationEnabled, options);
-  const slot = renderSlot(app.navPanels[0]!, { subPath: "" }, { rpc: {
+type Handler = (input: any) => unknown;
+async function mount(options: { items?: any[]; suggestions?: string; create?: () => Promise<unknown>; recommend?: () => unknown; search?: (input: { search: string; cursor?: string; statuses?: ("todo" | "backlog" | "done")[] }) => unknown; link?: () => unknown; integrationEnabled?: boolean; tasksAvailable?: boolean; tasksPluginEnabled?: boolean;
+  /** Fields laid over every snapshot, extra or replaced rpc handlers, and which component of the panel to render. */
+  patch?: Record<string, unknown>; rpc?: Record<string, Handler>; header?: boolean } = {}) {
+  const make = () => ({ ...snapshot(options.items, options.suggestions, options.integrationEnabled, options), ...options.patch });
+  let current = make();
+  const panel = app.navPanels[0]!;
+  const slot = renderSlot(options.header ? { ...panel, component: (panel as any).headerContent } : panel, { subPath: "" }, { rpc: {
     pulse_snapshot: () => current,
     pulse_task_projects: () => ({ projects: [{ id: "p1", name: "Project", prefix: "ABC" }] }),
     pulse_task_labels: () => ({ labels: [] }),
@@ -29,13 +34,44 @@ async function mount(options: { items?: any[]; suggestions?: string; create?: ()
     pulse_task_link: options.link ?? (() => current),
     pulse_task_recommend: options.recommend ?? (() => { throw new Error("Jev failed"); }),
     pulse_seen: () => current,
+    ...options.rpc,
   } });
   await waitFor(() => assert.ok(slot.inspection.rpcCalls.some((call) => call.method === "pulse_snapshot")));
-  return { slot, refresh: async () => {
-    current = snapshot(options.items, options.suggestions, options.integrationEnabled, options);
+  return { slot, current: () => current, make, refresh: async () => {
+    current = make();
     await slot.behavior.emitRealtime("pulse-changed", {});
   } };
 }
+const countOf = (slot: ReturnType<typeof renderSlot>, method: string) => slot.inspection.rpcCalls.filter((call) => call.method === method).length;
+/** Plain ids: the CSS.escape stub above doesn't produce selectors that match a ':'. */
+const plain = (id: string, extra: Record<string, unknown> = {}) => ({ ...baseItem, id, title: `Card ${id.toUpperCase()}`, ...extra });
+/** The error toast lives in the shared store: close it so it does not reach the next test. */
+const dismissError = () => { const b = document.querySelector<HTMLElement>(".pulse-toast--error .pulse-link"); if (b) fireEvent.click(b); };
+
+// Must stay first: the retry backoff only runs until the first snapshot has loaded.
+test("unmounting cancels the first-load retry and a refetch that was waiting its turn", async () => {
+  const { slot } = await mount({ rpc: { pulse_snapshot: () => { throw new Error("bb is starting"); } } });
+  await slot.findByText(/Couldn't load the board yet/);
+  const failed = countOf(slot, "pulse_snapshot");
+  slot.lifecycle.unmount();
+  await delay(1300); // the first retry is due after 1 s
+  assert.equal(countOf(slot, "pulse_snapshot"), failed, "no retry after unmount");
+
+  let finish!: (value: unknown) => void;
+  let hang = false;
+  const next = await mount({ rpc: { pulse_snapshot: () => (hang ? new Promise((resolve) => { finish = resolve; }) : snapshot()) } });
+  await next.slot.findByText("Review bins");
+  hang = true;
+  await next.slot.behavior.emitRealtime("pulse-changed", {});
+  await waitFor(() => assert.equal(typeof finish, "function"));
+  await next.slot.behavior.emitRealtime("pulse-changed", {}); // queued behind the one in flight
+  await delay(60);
+  const before = countOf(next.slot, "pulse_snapshot");
+  next.slot.lifecycle.unmount();
+  finish(snapshot());
+  await delay(80);
+  assert.equal(countOf(next.slot, "pulse_snapshot"), before, "the queued refetch is dropped with the panel");
+});
 
 test("missing Jev keeps manual task actions, guidance, and a surviving dialog", async () => {
   const { slot, refresh } = await mount();
@@ -254,7 +290,8 @@ test("pending linking traps both Tab directions on the modal and isolates the bo
       assert.equal(event.defaultPrevented, true);
       assert.equal(document.activeElement, dialog);
     }
-    assert.equal(dialog.closest(".pulse")?.querySelector(".pulse__inner")?.hasAttribute("inert"), true);
+    assert.equal(dialog.closest(".pulse") === null, true, "the dialog is outside the pane, on document.body");
+    assert.equal(document.querySelector(".pulse__inner")?.hasAttribute("inert"), true);
   } finally {
     await act(async () => { finish(snapshot()); });
     closeLink(slot);
@@ -518,4 +555,287 @@ test("a card folding off the board is skipped by the keyboard at once", async ()
     delete (dom.window as any).matchMedia;
     slot.lifecycle.unmount();
   }
+});
+
+
+// ---- 0.1.31 bug hunt ----
+
+test("a failed background refetch clears once a refetch works; an action error stays", async () => {
+  let fail = false;
+  const items = [plain("a")];
+  const { slot, refresh } = await mount({ items, rpc: { pulse_snapshot: () => { if (fail) throw new Error("socket dropped"); return snapshot(items); } } });
+  try {
+    await slot.findByText("Card A");
+    fail = true;
+    await act(refresh);
+    assert.ok(await slot.findByText("socket dropped"));
+    fail = false;
+    await act(refresh);
+    await waitFor(() => assert.equal(slot.queryByText("socket dropped") === null, true));
+    // An error from a click is not the refetch's to clear. (pulse_action has no handler here.)
+    fireEvent.click(slot.getByRole("button", { name: "Done" }));
+    const toast = await slot.findByText(/no rpc handler for "pulse_action"/);
+    await act(refresh);
+    await act(refresh);
+    assert.equal(toast.isConnected, true);
+  } finally { dismissError(); slot.lifecycle.unmount(); }
+});
+
+test("leaving the panel marks items seen, so coming back does not show them as new", async () => {
+  const items = [plain("a", { updatedAt: "2026-11-11T12:00:00Z" })];
+  const seenAt = "2026-11-12T00:00:00Z";
+  let lastViewedAt = "2026-11-10T00:00:00Z";
+  let finishSeen: ((value: unknown) => void) | undefined;
+  let hold = false;
+  const make = () => ({ ...snapshot(items), lastViewedAt });
+  const rpc = { pulse_snapshot: make, pulse_seen: () => { lastViewedAt = seenAt; return hold ? new Promise((resolve) => { finishSeen = () => resolve(make()); }) : make(); } };
+  const first = await mount({ items, rpc });
+  const fresh = async (slot: ReturnType<typeof renderSlot>) => (await slot.findByText("Card A")).closest("li")!.classList.contains("pulse-item--fresh");
+  assert.equal(await fresh(first.slot), true);
+  first.slot.lifecycle.unmount();
+  await delay(20);
+  const second = await mount({ items, rpc });
+  assert.equal(await fresh(second.slot), false, "the snapshot pulse_seen returned is kept");
+  // Reopened before the unmount's pulse_seen answers: the stale mark is corrected when it lands.
+  lastViewedAt = "2026-11-10T00:00:00Z";
+  const stale = countOf(second.slot, "pulse_snapshot");
+  await act(second.refresh);
+  await waitFor(() => assert.equal(countOf(second.slot, "pulse_snapshot") > stale, true));
+  await act(async () => { await delay(10); });
+  hold = true;
+  second.slot.lifecycle.unmount();
+  await waitFor(() => assert.equal(typeof finishSeen, "function"));
+  lastViewedAt = "2026-11-10T00:00:00Z";
+  const third = await mount({ items, rpc: { ...rpc, pulse_snapshot: () => ({ ...snapshot(items), lastViewedAt: "2026-11-10T00:00:00Z" }) } });
+  try {
+    assert.equal(await fresh(third.slot), true, "still new until the answer arrives");
+    lastViewedAt = seenAt;
+    await act(async () => { finishSeen!(undefined); await delay(10); });
+    await waitFor(async () => assert.equal(await fresh(third.slot), false));
+  } finally { hold = false; third.slot.lifecycle.unmount(); }
+});
+
+test("N ready to review drops a source filter that hides the ready item and focuses it", async () => {
+  const items = [plain("a"), plain("b", { source: "gmail", action: { threadId: "thr_1", status: "ready", startedAt: "2026-11-11T12:00:00Z", seenAt: null, summary: "drafted" } })];
+  const { slot } = await mount({ items });
+  try {
+    await slot.findByText("Card B");
+    const filters = within(slot.getByRole("navigation", { name: "Filter by source" }));
+    fireEvent.click(filters.getByRole("button", { name: /^Slack/ }));
+    await waitFor(() => assert.equal(slot.queryByText("Card B") === null, true));
+    act(() => { window.dispatchEvent(new (dom.window as any).CustomEvent("pulse:show-ready")); });
+    const row = (await slot.findByText("Card B")).closest("li")!;
+    assert.equal(filters.getByRole("button", { name: /^All/ }).getAttribute("aria-pressed"), "true");
+    await waitFor(() => assert.equal(document.activeElement === row, true));
+    assert.equal(row.classList.contains("pulse-item--flash"), true);
+  } finally { slot.lifecycle.unmount(); }
+});
+
+test("Run now stops showing Updating when the run was skipped, waits, or fails", async () => {
+  const automations = (failure: unknown = null) => ["hourly", "daily"].map((run) => ({ run, label: run === "hourly" ? "Hourly" : "Daily", schedule: "0 * * * *", enabled: true, paused: false, threadId: null, nextRunAt: null, failure: run === "hourly" ? failure : null }));
+  let result: unknown = { threadId: "thr_run", sent: false, reason: "skipped: could not read the queue on thr_run" };
+  const patch: Record<string, unknown> = { automations: automations() };
+  const { slot, refresh } = await mount({ header: true, patch, rpc: { pulse_run_now: () => result } });
+  try {
+    const run = await slot.findByRole("button", { name: "Run now" });
+    fireEvent.click(run);
+    assert.ok(await slot.findByText("Run failed"), "a skipped run says so at once");
+    assert.match(slot.getByRole("alert").getAttribute("title")!, /could not read the queue/);
+    assert.equal((slot.getByRole("button", { name: "Run now" }) as HTMLButtonElement).disabled, false);
+
+    result = { threadId: "thr_run", sent: false, reason: "waiting: the Hourly thread has a queued message waiting on host-offline" };
+    fireEvent.click(slot.getByRole("button", { name: "Run now" }));
+    await waitFor(() => assert.equal(countOf(slot, "pulse_run_now"), 2));
+    await waitFor(() => assert.equal(slot.queryByText("Updating…") === null, true));
+    assert.equal(slot.queryByText("Run failed") === null, true, "a waiting run is not a failure");
+
+    // Sent, then the turn fails: the failure recorded for that run ends the wait.
+    result = { threadId: "thr_run", sent: true };
+    fireEvent.click(slot.getByRole("button", { name: "Run now" }));
+    assert.ok(await slot.findByText("Updating…"));
+    patch.automations = automations({ at: new Date(Date.now() + 1000).toISOString(), error: "connection-failed", threadId: "thr_run" });
+    await act(refresh);
+    await waitFor(() => assert.equal(slot.queryByText("Updating…") === null, true));
+  } finally { slot.lifecycle.unmount(); }
+});
+
+test("a run's Run button is disabled while its manual start is in flight", async () => {
+  let finish!: (value: unknown) => void;
+  const automations = ["hourly", "daily"].map((run) => ({ run, label: run === "hourly" ? "Hourly" : "Daily", schedule: "0 * * * *", enabled: true, paused: false, threadId: null, nextRunAt: null, failure: null }));
+  const { slot } = await mount({ header: true, patch: { automations }, rpc: { pulse_run_now: () => new Promise((resolve) => { finish = resolve; }) } });
+  try {
+    const openMenu = async () => { fireEvent.click(await slot.findByRole("button", { name: "Pulse runs" })); return slot.getAllByRole("menuitem", { name: "Run" }) as HTMLButtonElement[]; };
+    fireEvent.click((await openMenu())[1]!); // Daily
+    await waitFor(() => assert.equal(countOf(slot, "pulse_run_now"), 1));
+    const [hourly, daily] = await openMenu();
+    assert.equal(daily!.disabled, true);
+    assert.equal(hourly!.disabled, false);
+    await act(async () => { finish({ threadId: "thr_daily", sent: true }); });
+    await waitFor(() => assert.equal((slot.getAllByRole("menuitem", { name: "Run" })[1] as HTMLButtonElement).disabled, false));
+    assert.equal(countOf(slot, "pulse_run_now"), 1);
+  } finally { slot.lifecycle.unmount(); }
+});
+
+test("opening a linked task moves bb's router in place instead of reloading the window", async () => {
+  const { slot } = await mount({ items: [{ ...baseItem, taskLinks: [{ id: "t9", key: "ABC 9", title: "Linked" }] }] });
+  let pops = 0;
+  const onPop = () => { pops++; };
+  window.addEventListener("popstate", onPop);
+  try {
+    fireEvent.click(await slot.findByRole("button", { name: "Quick actions" }));
+    fireEvent.click(slot.getByRole("menuitem", { name: "Open linked task ABC 9" }));
+    assert.equal(window.location.pathname, "/plugins/tasks/tasks/task/ABC%209");
+    assert.equal(pops, 1);
+  } finally {
+    window.removeEventListener("popstate", onPop);
+    window.history.pushState(null, "", "/");
+    slot.lifecycle.unmount();
+  }
+});
+
+test("Clear all offers Undo only for the FYIs that were dismissed", async () => {
+  const items = ["a", "b"].map((id) => plain(id, { kind: "fyi" }));
+  const { slot } = await mount({ items, rpc: { pulse_action: () => { throw new Error("store is locked"); } } });
+  try {
+    fireEvent.click(await slot.findByRole("button", { name: "Clear all" }));
+    assert.ok(await slot.findByText("store is locked"));
+    assert.equal(slot.queryByRole("button", { name: "Undo" }) === null, true);
+    assert.ok(slot.getByText("Card A"), "the failed dismiss is back on the board");
+  } finally { dismissError(); slot.lifecycle.unmount(); }
+
+  const partial = await mount({ items, rpc: { pulse_action: ({ id }: { id: string }) => { if (id === "a") throw new Error("store is locked"); return snapshot(items.filter((i) => i.id !== "b")); } } });
+  try {
+    fireEvent.click(await partial.slot.findByRole("button", { name: "Clear all" }));
+    assert.ok(await partial.slot.findByText("Cleared 1 FYI"));
+  } finally { dismissError(); partial.slot.lifecycle.unmount(); }
+});
+
+test("an earlier action that finishes late does not clear a later click on the same card", async () => {
+  const items = [plain("a")];
+  const pending: ((value: unknown) => void)[] = [];
+  const { slot } = await mount({ items, rpc: { pulse_action: () => new Promise((resolve) => pending.push(resolve)) } });
+  try {
+    // Looked up each time: a snoozed card moves to Later, which is another list element.
+    const row = () => slot.getByText("Card A").closest("li")!;
+    await slot.findByText("Card A");
+    fireEvent.click(within(row()).getByRole("button", { name: "Snooze" }));
+    fireEvent.click(within(row()).getByRole("menuitem", { name: "1 hour" }));
+    await waitFor(() => assert.equal(row().classList.contains("pulse-item--snoozed"), true));
+    fireEvent.click(within(row()).getByRole("button", { name: "Wake now" }));
+    await waitFor(() => assert.equal(pending.length, 2));
+    assert.equal(row().classList.contains("pulse-item--open"), true);
+    // The snooze answers first, with the server's snoozed item; the wake is still on its way.
+    const snoozed = [{ ...items[0], status: "snoozed", snoozedUntil: new Date(Date.now() + 3_600_000).toISOString() }];
+    await act(async () => { pending[0]!(snapshot(snoozed)); });
+    assert.equal(row().classList.contains("pulse-item--open"), true, "the newer click still shows");
+    await act(async () => { pending[1]!(snapshot(items)); });
+    assert.equal(row().classList.contains("pulse-item--open"), true);
+  } finally { slot.lifecycle.unmount(); }
+});
+
+test("a header popover ignores scrolls that do not move its button and stays inside a narrow pane", async () => {
+  const { slot } = await mount();
+  const width = window.innerWidth;
+  const proto = (dom.window as any).HTMLElement.prototype;
+  const rect = proto.getBoundingClientRect;
+  try {
+    const more = await slot.findByRole("button", { name: "More actions" });
+    (window as any).innerWidth = 300;
+    proto.getBoundingClientRect = function () { return this === more ? { top: 10, bottom: 30, left: 80, right: 100, width: 20, height: 20 } : rect.call(this); };
+    fireEvent.click(more);
+    const pop = await slot.findByRole("dialog", { name: "More actions" });
+    assert.equal(pop.style.right, "8px", "clamped: 200px would push a 284px popover past the left edge");
+    const sibling = document.body.appendChild(document.createElement("div"));
+    fireEvent.scroll(sibling);
+    fireEvent.scroll(pop);
+    assert.equal(pop.isConnected, true);
+    sibling.remove();
+    fireEvent.scroll(more.closest(".pulse")!);
+    await waitFor(() => assert.equal(pop.isConnected, false));
+    fireEvent.click(more);
+    const again = await slot.findByRole("dialog", { name: "More actions" });
+    fireEvent.scroll(document);
+    await waitFor(() => assert.equal(again.isConnected, false));
+  } finally {
+    proto.getBoundingClientRect = rect;
+    (window as any).innerWidth = width;
+    slot.lifecycle.unmount();
+  }
+});
+
+test("clicking or selecting inside the open detail does not fold the card", async () => {
+  const { slot } = await mount({ items: [plain("a")] });
+  const getSelection = window.getSelection;
+  try {
+    const title = await slot.findByText("Card A");
+    const row = title.closest("li")!;
+    fireEvent.click(title);
+    await waitFor(() => assert.equal(row.getAttribute("aria-expanded"), "true"));
+    fireEvent.click(within(row).getByText("Why it's here"));
+    fireEvent.click(row.querySelector(".pulse-item__more")!);
+    assert.equal(row.getAttribute("aria-expanded"), "true");
+    // A drag that selects text in the card ends in a click on the body.
+    (window as any).getSelection = () => ({ toString: () => "UI details" });
+    fireEvent.click(within(row).getByText("UI details"));
+    assert.equal(row.getAttribute("aria-expanded"), "true");
+    (window as any).getSelection = getSelection;
+    fireEvent.click(within(row).getByText("UI details"));
+    await waitFor(() => assert.equal(row.getAttribute("aria-expanded"), "false"));
+  } finally { (window as any).getSelection = getSelection; slot.lifecycle.unmount(); }
+});
+
+test("an open task dialog closes with the panel and does not come back with it", async () => {
+  const first = await mount();
+  fireEvent.click(await first.slot.findByRole("button", { name: "Quick actions" }));
+  fireEvent.click(first.slot.getByRole("menuitem", { name: "Create task…" }));
+  const dialog = await first.slot.findByRole("dialog", { name: "Create task" });
+  assert.equal(dialog.closest(".pulse-task-overlay")!.parentElement === document.body, true);
+  first.slot.lifecycle.unmount();
+  assert.equal(dialog.isConnected, false);
+  assert.equal(document.querySelector(".pulse-task-overlay") === null, true);
+  const second = await mount();
+  try {
+    await second.slot.findByText("Review bins");
+    assert.equal(second.slot.queryByRole("dialog") === null, true);
+    assert.equal(document.querySelector(".pulse__inner")?.hasAttribute("inert"), false);
+  } finally { second.slot.lifecycle.unmount(); }
+});
+
+test("reopening quick actions never shows the last recommendation while the new one loads", async () => {
+  let calls = 0;
+  const match = { id: "t2", key: "ABC-2", title: "Tracking task", status: "todo", projectId: "p1", labelIds: [] };
+  const { slot } = await mount({ suggestions: "available", recommend: () => (++calls === 1 ? { match, related: null, suggestions: [], projects: [] } : new Promise(() => {})) });
+  try {
+    const trigger = await slot.findByRole("button", { name: "Quick actions" });
+    fireEvent.click(trigger);
+    assert.ok(await slot.findByRole("menuitem", { name: /Link recommended task/ }));
+    fireEvent.click(trigger);
+    await waitFor(() => assert.equal(slot.queryByRole("menu") === null, true));
+    // Every DOM change of the reopen, including a frame React replaces before the test can look.
+    const shown: string[] = [];
+    const observer = new (dom.window as any).MutationObserver((records: any[]) => { for (const r of records) for (const n of r.addedNodes) shown.push(n.textContent ?? ""); });
+    observer.observe(document.body, { childList: true, subtree: true });
+    fireEvent.click(trigger);
+    assert.ok(await slot.findByText("Finding tasks…"));
+    await delay(0);
+    observer.disconnect();
+    assert.equal(shown.some((text) => text.includes("Link recommended task")), false);
+    assert.equal(calls, 2);
+  } finally { slot.lifecycle.unmount(); }
+});
+
+test("Keyboard shortcuts from the More menu takes focus into the list, not back to More", async () => {
+  const { slot } = await mount();
+  try {
+    const more = await slot.findByRole("button", { name: "More actions" });
+    fireEvent.click(more);
+    fireEvent.click(await slot.findByText("Keyboard shortcuts"));
+    const help = await slot.findByRole("dialog", { name: "Keyboard shortcuts" });
+    assert.equal(help.parentElement === document.body, true);
+    assert.equal(slot.queryByRole("dialog", { name: "More actions" }) === null, true);
+    assert.equal(document.activeElement === more, false);
+    assert.equal(document.activeElement === within(help).getByRole("button", { name: "Close" }), true);
+    fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+    await waitFor(() => assert.equal(help.isConnected, false));
+  } finally { slot.lifecycle.unmount(); }
 });

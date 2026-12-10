@@ -1,5 +1,6 @@
 // bb-plugin-pulse — panel frontend. Compiled by `bb plugin build`.
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { createPortal } from "react-dom";
 import { toast } from "sonner";
 import {
   definePluginApp,
@@ -90,24 +91,51 @@ type Shared = { snapshot: PulseSnapshot | null; error: string; overlay: Record<s
 let shared: Shared = { snapshot: null, error: "", overlay: {}, taskDialog: null };
 const listeners = new Set<() => void>();
 const setShared = (patch: Partial<Shared>) => { shared = { ...shared, ...patch }; listeners.forEach((f) => f()); };
-const subscribe = (f: () => void) => { listeners.add(f); return () => { listeners.delete(f); }; };
+const subscribe = (f: () => void) => {
+  listeners.add(f);
+  return () => {
+    listeners.delete(f);
+    // Nothing of Pulse is on screen: stop polling until the next mount asks again.
+    if (listeners.size === 0) {
+      clearTimeout(fetchTimer); fetchTimer = undefined;
+      clearTimeout(retryTimer); retryTimer = undefined;
+      again = false;
+    }
+  };
+};
+/** True while `shared.error` came from a snapshot fetch, so only the next good fetch clears it. */
+let fetchError = false;
+/** Show (or clear) an error from an action; a background refetch then leaves it alone. */
+const showError = (error: string) => { fetchError = false; setShared({ error }); };
 const accept = (next: unknown) => {
   const snap = next as PulseSnapshot | null;
   if (snap && Array.isArray(snap.items) && isNewer(shared.snapshot, snap)) setShared({ snapshot: snap });
 };
 function openLinkedTask(key: string) {
-  // The SDK URL opener uses Browser. Stay in the current BB view for this cross-plugin route.
-  window.location.assign(`/plugins/tasks/tasks/task/${encodeURIComponent(key)}`);
+  // The SDK URL opener uses Browser. Stay in the current BB view for this cross-plugin route:
+  // a history entry plus popstate moves bb's router without reloading the window.
+  const url = `/plugins/tasks/tasks/task/${encodeURIComponent(key)}`;
+  if (typeof window.history?.pushState === "function" && typeof window.PopStateEvent === "function") {
+    window.history.pushState(null, "", url);
+    window.dispatchEvent(new window.PopStateEvent("popstate"));
+  } else {
+    window.location.assign(url);
+  }
 }
 function taskSucceeded(result: unknown, itemId: string, key?: string, created = false) {
   accept(result);
   const taskKey = key ?? (result as PulseSnapshot).items.find((item) => item.id === itemId)?.taskLinks?.at(-1)?.key;
-  setShared({ error: "" });
+  showError("");
   toast.success(created ? `Created and linked ${taskKey ?? "task"}` : `Linked ${taskKey ?? "task"}`, {
     position: "top-right", duration: 8000,
     ...(taskKey ? { action: { label: "Open task", onClick: () => openLinkedTask(taskKey) } } : {}),
   });
 }
+/** The newest overlay per item: an earlier action that finishes late must not clear a later one. */
+const overlayTokens = new Map<string, number>();
+let overlaySeq = 0;
+/** `pulse_seen` calls sent on unmount that have not answered yet. */
+let seenPending = 0;
 let rpcRef: Rpc | null = null;
 let fetchTimer: ReturnType<typeof setTimeout> | undefined;
 let inflight = false;
@@ -116,22 +144,27 @@ let failures = 0;
 let retryTimer: ReturnType<typeof setTimeout> | undefined;
 /** Coalesce refetch requests (both components hear every signal) into one call. */
 function requestRefetch(delay = 30) {
-  if (fetchTimer) return;
+  if (fetchTimer || listeners.size === 0) return;
   fetchTimer = setTimeout(() => { fetchTimer = undefined; void fetchNow(); }, delay);
 }
 async function fetchNow() {
-  if (!rpcRef) return;
+  if (!rpcRef || listeners.size === 0) return;
   if (inflight) { again = true; return; }
   inflight = true;
   try {
     accept(await rpcRef.call("pulse_snapshot", null));
     failures = 0;
-    if (shared.error && !shared.snapshot) setShared({ error: "" });
+    clearTimeout(retryTimer); retryTimer = undefined;
+    if (fetchError) {
+      fetchError = false;
+      if (shared.error) setShared({ error: "" });
+    }
   } catch (cause) {
     failures++;
+    fetchError = true;
     setShared({ error: errorText(cause) });
     // Until a first snapshot arrives the board has nothing to show: keep trying, backing off.
-    if (!shared.snapshot) {
+    if (!shared.snapshot && listeners.size > 0) {
       clearTimeout(retryTimer);
       retryTimer = setTimeout(() => requestRefetch(0), Math.min(30_000, 1000 * 2 ** Math.min(failures - 1, 5)));
     }
@@ -172,10 +205,10 @@ function usePulse() {
   const call = useCallback(async <T,>(promise: Promise<T>): Promise<T | null> => {
     try {
       const result = await promise;
-      if (shared.error) setShared({ error: "" });
+      if (shared.error) showError("");
       return result;
     } catch (cause) {
-      setShared({ error: errorText(cause) });
+      showError(errorText(cause));
       return null;
     }
   }, []);
@@ -184,13 +217,23 @@ function usePulse() {
     accept(next);
     return next !== null;
   }, [call]);
-  const setError = useCallback((error: string) => setShared({ error }), []);
-  const setOverlay = useCallback((id: string, patch: Partial<PulseItem> | null) => {
+  const setError = useCallback((error: string) => showError(error), []);
+  /** Show a pending click on a card. Returns the token that `clearOverlay` needs. */
+  const setOverlay = useCallback((id: string, patch: Partial<PulseItem>): number => {
+    const token = ++overlaySeq;
+    overlayTokens.set(id, token);
+    setShared({ overlay: { ...shared.overlay, [id]: patch } });
+    return token;
+  }, []);
+  /** Drop a pending click, unless a later click on the same card has replaced it. */
+  const clearOverlay = useCallback((id: string, token: number) => {
+    if (overlayTokens.get(id) !== token) return;
+    overlayTokens.delete(id);
     const overlay = { ...shared.overlay };
-    if (patch) overlay[id] = patch; else delete overlay[id];
+    delete overlay[id];
     setShared({ overlay });
   }, []);
-  return { rpc, snapshot: state.snapshot, error: state.error, overlay: state.overlay, taskDialog: state.taskDialog, setError, setOverlay, mutate, call, retry: () => requestRefetch(0) };
+  return { rpc, snapshot: state.snapshot, error: state.error, overlay: state.overlay, taskDialog: state.taskDialog, setError, setOverlay, clearOverlay, mutate, call, retry: () => requestRefetch(0) };
 }
 
 /**
@@ -223,6 +266,19 @@ function useMenu() {
     document.addEventListener("keydown", key, true);
     return () => { document.removeEventListener("mousedown", outside); document.removeEventListener("keydown", key, true); };
   }, [open, close]);
+  // Keep the open list inside the pane: flip it above a trigger near the bottom edge, and pull it
+  // right when it would cross the left edge. Checked on each render because the content can grow.
+  const shift = useRef(0);
+  useLayoutEffect(() => {
+    if (!open) { shift.current = 0; return; }
+    const list = root.current?.querySelector<HTMLElement>(".pulse-menu__list");
+    const anchor = trigger.current?.getBoundingClientRect();
+    const r = list?.getBoundingClientRect();
+    if (!list || !anchor || !r || !r.width) return;
+    if (r.bottom > window.innerHeight - 8 && anchor.top > window.innerHeight - anchor.bottom) list.classList.add("pulse-menu__list--up");
+    const left = r.left - shift.current;
+    if (left < 8) { shift.current = 8 - left; list.style.right = `${-shift.current}px`; }
+  });
   return { open, setOpen, close, root, trigger, toggle: () => setOpen((v) => !v) };
 }
 
@@ -251,7 +307,7 @@ function SnoozeMenu({ onPick }: { onPick: (until: string) => void }) {
     <div className="pulse-menu" ref={m.root}>
       <IconButton btnRef={m.trigger} icon="Clock" label="Snooze" onClick={() => { setCustom(null); m.toggle(); }} aria-haspopup="menu" aria-expanded={m.open} />
       {m.open ? (
-        <div className="pulse-menu__list" role="menu" aria-label="Snooze until">
+        <div className="pulse-menu__list pulse-snooze-menu" role="menu" aria-label="Snooze until">
           {snoozeOptions().map((o) => (
             <button key={o.label} type="button" role="menuitem" className="pulse-menu__item" onClick={() => pick(o.until)}>{o.label}</button>
           ))}
@@ -318,6 +374,10 @@ function QuickMenu({ item, rpc, tasksAvailable, suggestions, visible }: { item: 
       .finally(() => { if (live) setLoading(false); });
     return () => { live = false; };
   }, [m.open, tasksAvailable, suggestions, item.id, rpc]);
+  // A closed menu keeps no result: the next open starts clean instead of showing the last one.
+  useEffect(() => {
+    if (!menuOpen) { setRecommendation(null); setRecommendError(""); setLoading(false); }
+  }, [menuOpen]);
   useEffect(() => {
     if (!copied) return;
     const t = setTimeout(() => setCopied(null), 2500);
@@ -341,7 +401,7 @@ function QuickMenu({ item, rpc, tasksAvailable, suggestions, visible }: { item: 
   };
   return (
     <div className="pulse-menu" ref={m.root}>
-      <button ref={m.trigger} type="button" className={`pulse-icon-btn${copied ? " pulse-icon-btn--done" : ""}`} onClick={() => { if (!m.open && tasksAvailable && suggestions === "available") setLoading(true); m.toggle(); }}
+      <button ref={m.trigger} type="button" className={`pulse-icon-btn${copied ? " pulse-icon-btn--done" : ""}`} onClick={() => { setRecommendation(null); setRecommendError(""); setLoading(!m.open && tasksAvailable && suggestions === "available"); m.toggle(); }}
         aria-label="Quick actions" aria-haspopup="menu" aria-expanded={m.open}
         data-tip={m.open ? undefined : copied ? `Copied for \u201c${copied}\u201d. Paste and send` : "Quick actions"}>
         <Icon name={copied ? "Check" : "pulse-sparkles"} fallback="Circle" className="pulse-icon" aria-hidden />
@@ -366,7 +426,7 @@ function QuickMenu({ item, rpc, tasksAvailable, suggestions, visible }: { item: 
             <div className="pulse-menu__sep" role="separator" />
             <div className="pulse-quick__section-title" role="presentation">Tasks</div>
             <button type="button" role="menuitem" className="pulse-menu__item pulse-quick__item" onClick={() => { m.close(false); setShared({ taskDialog: { item, mode: "create", recommendation, trigger: m.trigger.current } }); }}><span className="pulse-quick__label">Create task…</span></button>
-            {suggestions === "available" && recommendation?.match ? <button type="button" role="menuitem" className="pulse-menu__item pulse-quick__item" onClick={() => { m.close(); void rpc.call("pulse_task_link", { id: item.id, key: recommendation.match!.key, recommended: true }).then((result) => taskSucceeded(result, item.id, recommendation.match!.key)).catch((e: unknown) => setShared({ error: errorText(e) })); }}>
+            {suggestions === "available" && recommendation?.match ? <button type="button" role="menuitem" className="pulse-menu__item pulse-quick__item" onClick={() => { m.close(); void rpc.call("pulse_task_link", { id: item.id, key: recommendation.match!.key, recommended: true }).then((result) => taskSucceeded(result, item.id, recommendation.match!.key)).catch((e: unknown) => showError(errorText(e))); }}>
               <span className="pulse-quick__label">Link recommended task</span>
               <span className="pulse-quick__hint">{recommendation.match.key} · {recommendation.match.title}</span>
             </button> : null}
@@ -618,7 +678,12 @@ function ItemRow({ item, fresh, compact = false, focused, expanded, starting, fl
     <li className={`pulse-item pulse-item--${item.status}${item.priority === "high" ? " pulse-item--high" : ""}${fresh ? " pulse-item--fresh" : ""}${flash ? " pulse-item--flash" : ""}`}
       aria-label={fresh ? `New: ${item.title}` : item.title} tabIndex={focused ? 0 : -1} data-item-id={item.id} data-ready={readyUnread || undefined}
       aria-expanded={expanded} onFocus={(e) => { if (e.target === e.currentTarget) onFocus(); }}>
-      <div className="pulse-item__body" onClick={(e) => { if (!(e.target as HTMLElement).closest("a, button, input, select, textarea, form")) onToggle(); }}>
+      <div className="pulse-item__body" onClick={(e) => {
+        // Reading or selecting the open detail must not fold the card.
+        if ((e.target as HTMLElement).closest("a, button, input, select, textarea, form, .pulse-item__more")) return;
+        if (window.getSelection?.()?.toString().trim()) return;
+        onToggle();
+      }}>
         <div className="pulse-item__title">
           {webUrl(item.url) ? <UrlLink href={webUrl(item.url)!} className="pulse-link">{inlineCode(item.title)}</UrlLink> : <span>{inlineCode(item.title)}</span>}
         </div>
@@ -729,10 +794,12 @@ function automationNote(a: Automation, r: PulseRun | undefined): { text: string;
 }
 
 /** Last updated + Run now + a menu holding the individual runs (Pulse's own schedules). */
-function CaptureControl({ snapshot, capturing, runError, onCapture, onRun, onToggle, onOpenThread }: {
+function CaptureControl({ snapshot, capturing, runError, dispatching, onCapture, onRun, onToggle, onOpenThread }: {
   snapshot: PulseSnapshot;
   capturing: boolean;
   runError: string;
+  /** Runs whose manual start has not answered yet. */
+  dispatching: ReadonlySet<string>;
   onCapture: () => void;
   onRun: (a: Automation) => void;
   onToggle: (a: Automation) => void;
@@ -776,7 +843,7 @@ function CaptureControl({ snapshot, capturing, runError, onCapture, onRun, onTog
                     {isPaused(a) ? "Resume" : "Pause"}
                   </button>
                 )}
-                <button type="button" role="menuitem" className="pulse-btn pulse-btn--small" onClick={() => { m.close(false); onRun(a); }}>{a.failure || a.overdue ? "Retry" : "Run"}</button>
+                <button type="button" role="menuitem" className="pulse-btn pulse-btn--small" disabled={dispatching.has(a.run)} onClick={() => { m.close(false); onRun(a); }}>{a.failure || a.overdue ? "Retry" : "Run"}</button>
               </div>
             );
           })}
@@ -811,19 +878,31 @@ function closedAt(i: PulseItem): string {
  */
 function HeaderPopover({ icon, label, short, badge, warn, children }: {
   icon: string; label: string; short?: string; badge?: number; warn?: boolean;
-  children: (close: () => void) => React.ReactNode;
+  children: (close: (refocus?: boolean) => void) => React.ReactNode;
 }) {
   const [open, setOpen] = useState(false);
   const [pos, setPos] = useState<{ top: number; right: number } | null>(null);
   const btn = useRef<HTMLButtonElement>(null);
   const pop = useRef<HTMLDivElement>(null);
-  const close = useCallback(() => { setOpen(false); btn.current?.focus(); }, []);
+  const close = useCallback((refocus = true) => { setOpen(false); if (refocus) btn.current?.focus(); }, []);
+  /** Under the button, right edges aligned, and never past the left edge of a narrow pane. */
+  const place = useCallback(() => {
+    const r = btn.current?.getBoundingClientRect();
+    if (!r) return;
+    const width = pop.current?.offsetWidth || Math.min(400, window.innerWidth - 16);
+    const maxRight = Math.max(8, window.innerWidth - 8 - width);
+    const top = r.bottom + 6;
+    const right = Math.min(maxRight, Math.max(8, window.innerWidth - r.right));
+    setPos((p) => (p && p.top === top && p.right === right ? p : { top, right }));
+  }, []);
   const toggle = () => {
     if (open) return close();
-    const r = btn.current?.getBoundingClientRect();
-    if (r) setPos({ top: r.bottom + 6, right: Math.max(8, window.innerWidth - r.right) });
+    place();
     setOpen(true);
   };
+  // Measured again once the popover is in the DOM, and when its content changes width
+  // (the More menu is 220px; its Closed view and the Run Log are 400px).
+  useLayoutEffect(() => { if (open) place(); });
   useEffect(() => {
     if (!open) return;
     pop.current?.focus();
@@ -832,7 +911,12 @@ function HeaderPopover({ icon, label, short, badge, warn, children }: {
       if (!pop.current?.contains(t) && !btn.current?.contains(t)) setOpen(false);
     };
     const esc = (e: KeyboardEvent) => { if (e.key === "Escape") { e.stopPropagation(); close(); } };
-    const scrolled = (e: Event) => { if (!pop.current?.contains(e.target as Node)) setOpen(false); };
+    // Only a scroll that moves the button leaves the popover behind: not one inside the popover,
+    // and not one in another split pane.
+    const scrolled = (e: Event) => {
+      const t = e.target;
+      if (t instanceof Node && btn.current && (t === document || t.contains(btn.current))) setOpen(false);
+    };
     const resized = () => setOpen(false);
     document.addEventListener("mousedown", outside);
     document.addEventListener("keydown", esc, true);
@@ -1086,28 +1170,49 @@ function useItems(snapshot: PulseSnapshot | null, overlay: Record<string, Partia
 function PulseHeader() {
   const { rpc, snapshot, overlay, mutate, call } = usePulse();
   const navigate = useBbNavigate();
-  const [capturingSince, setCapturingSince] = useState<string | null>(null);
+  const [capturingRun, setCapturingRun] = useState<{ run: RunName; since: string } | null>(null);
+  const [dispatching, setDispatching] = useState<ReadonlySet<RunName>>(new Set());
+  const inFlight = useRef(new Set<RunName>());
   const [runError, setRunError] = useState("");
   const items = useItems(snapshot, overlay);
-  // A capture is finished when a run logs after we started it (or after 15 minutes, as a fallback).
+  // A capture is finished when a run logs after we started it, when that run records a failure
+  // (a skipped send, a failed turn), or after 15 minutes as a fallback.
   const last = snapshot ? latestRun(snapshot) : undefined;
-  const capturing = !!capturingSince && !(last && last.finishedAt > capturingSince) && Date.now() - Date.parse(capturingSince) < 15 * 60_000;
-  useEffect(() => { if (capturingSince && !capturing) setCapturingSince(null); }, [capturingSince, capturing]);
+  const failure = capturingRun ? snapshot?.automations.find((a) => a.run === capturingRun.run)?.failure : null;
+  const capturing = !!capturingRun && !(last && last.finishedAt > capturingRun.since) && !(failure && failure.at >= capturingRun.since)
+    && Date.now() - Date.parse(capturingRun.since) < 15 * 60_000;
+  useEffect(() => { if (capturingRun && !capturing) setCapturingRun(null); }, [capturingRun, capturing]);
   useEffect(() => {
     if (!runError) return;
     const t = setTimeout(() => setRunError(""), 60_000);
     return () => clearTimeout(t);
   }, [runError]);
   const startRun = useCallback(async (name: RunName) => {
-    setCapturingSince(new Date().toISOString());
+    // One manual start per run at a time: a second click would only queue behind the first.
+    if (inFlight.current.has(name)) return;
+    inFlight.current.add(name);
+    setDispatching(new Set(inFlight.current));
+    const since = new Date().toISOString();
+    const stop = () => setCapturingRun((cur) => (cur?.since === since ? null : cur));
+    setCapturingRun({ run: name, since });
     setRunError("");
     try {
-      await rpc.call("pulse_run_now", { run: name });
+      const res = await rpc.call("pulse_run_now", { run: name });
+      if (!res.sent) {
+        // Nothing was sent (the thread was skipped, or bb still holds a queued message for it),
+        // so no run will log: stop the spinner now, and say why when it was skipped.
+        stop();
+        if (res.reason?.startsWith("skipped")) setRunError(res.reason);
+        requestRefetch(0);
+      }
     } catch (cause) {
       // Say why in the title bar (the page banner shows the same text).
-      setCapturingSince(null);
+      stop();
       setRunError(errorText(cause));
       void call(Promise.reject(cause));
+    } finally {
+      inFlight.current.delete(name);
+      setDispatching(new Set(inFlight.current));
     }
   }, [rpc, call]);
   if (!snapshot) return null;
@@ -1120,7 +1225,7 @@ function PulseHeader() {
           {ready} ready to review
         </button>
       ) : null}
-      <CaptureControl snapshot={snapshot} capturing={capturing} runError={runError}
+      <CaptureControl snapshot={snapshot} capturing={capturing} runError={runError} dispatching={dispatching}
         onCapture={() => void startRun("hourly")}
         onRun={(a) => void startRun(a.run as RunName)}
         onToggle={(a) => void mutate(rpc.call("pulse_set_run_enabled", { run: a.run as RunName, enabled: isPaused(a) }))}
@@ -1152,29 +1257,61 @@ function collapseRows(root: HTMLElement | null, ids: string[]): Promise<unknown>
   }));
 }
 
+/** Active items by horizon, in board order. Within Later: actionable first, then waiting, then snoozed. */
+function bucketed(rows: PulseItem[]): Record<Horizon, PulseItem[]> {
+  const buckets: Record<Horizon, PulseItem[]> = { now: [], next: [], later: [], info: [] };
+  for (const i of rows) if (isActive(i)) buckets[horizonOf(i)].push(i);
+  const laterRank = (i: PulseItem) => (i.status === "open" ? 0 : i.status === "waiting" ? 1 : 2);
+  buckets.later.sort((a, b) => laterRank(a) - laterRank(b));
+  return buckets;
+}
+
 const SHORTCUTS: [string, string][] = [
   ["j / k", "Next / previous item"], ["Enter", "Open the source"], ["i", "Show or hide details"], ["e", "Done"], ["s", "Snooze"],
   ["x", "Dismiss"], ["a", "Start or open the agent thread"], [".", "Quick actions"], ["z", "Undo"], ["?", "This list"],
 ];
 
 function PulsePage() {
-  const { rpc, snapshot, overlay, taskDialog, error, setError, setOverlay, mutate, call, retry } = usePulse();
+  const { rpc, snapshot, overlay, taskDialog, error, setError, setOverlay, clearOverlay, mutate, call, retry } = usePulse();
   const navigate = useBbNavigate();
   const [filter, setFilter] = useState<"all" | Source>("all");
   const [focusedId, setFocusedId] = useState<string | null>(null);
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [startingIds, setStartingIds] = useState<Set<string>>(new Set());
   const [undo, setUndo] = useState<Undo | null>(null);
-  const [flashId, setFlashId] = useState<string | null>(null);
+  /** The row "N ready to review" points at; `n` changes on every click so a repeat refocuses it. */
+  const [flash, setFlash] = useState<{ id: string; n: number } | null>(null);
   const [shortcuts, setShortcuts] = useState(false);
+  const shortcutsClose = useRef<HTMLButtonElement>(null);
+  const flashTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const board = useRef<HTMLDivElement>(null);
   /** Cards folding closed on their way off the board. The keyboard skips them at once, not after the fold. */
   const leaving = useRef(new Set<string>());
 
   // "New" markers compare against the last time the user looked; leaving the panel counts as looking.
   const lastViewedOnOpen = useRef<string | null | undefined>(undefined);
+  // Reopened before the last close's pulse_seen answered: the first snapshot can predate it, so
+  // take the newer lastViewedAt once when it lands. Otherwise seen items would stay marked new.
+  const awaitingSeen = useRef(seenPending > 0);
   if (snapshot && lastViewedOnOpen.current === undefined) lastViewedOnOpen.current = snapshot.lastViewedAt;
-  useEffect(() => () => { void rpc.call("pulse_seen", null).catch(() => undefined); }, [rpc]);
+  else if (snapshot && awaitingSeen.current && (snapshot.lastViewedAt ?? "") > (lastViewedOnOpen.current ?? "")) {
+    lastViewedOnOpen.current = snapshot.lastViewedAt;
+    awaitingSeen.current = false;
+  }
+  useEffect(() => () => {
+    seenPending++;
+    void rpc.call("pulse_seen", null).then(accept).catch(() => undefined).finally(() => { seenPending--; });
+    // The dialog lives in the shared store; left there, it would reopen with the panel.
+    if (shared.taskDialog) setShared({ taskDialog: null });
+  }, [rpc]);
+  useEffect(() => () => clearTimeout(flashTimer.current), []);
+  // Opening the shortcut list moves focus into it, and closing gives focus back.
+  useEffect(() => {
+    if (!shortcuts) return;
+    const before = document.activeElement instanceof HTMLElement && document.activeElement !== document.body ? document.activeElement : null;
+    shortcutsClose.current?.focus();
+    return () => { if (before?.isConnected) before.focus(); else board.current?.focus(); };
+  }, [shortcuts]);
 
   useEffect(() => {
     if (!undo) return;
@@ -1192,25 +1329,25 @@ function PulsePage() {
       leaving.current.add(item.id);
       await collapseRows(board.current, [item.id]);
     }
-    setOverlay(item.id, { status: target as PulseItem["status"], snoozedUntil: action === "snooze" ? until ?? null : null });
+    const token = setOverlay(item.id, { status: target as PulseItem["status"], snoozedUntil: action === "snooze" ? until ?? null : null });
     leaving.current.delete(item.id);
     const ok = await mutate(rpc.call("pulse_action", until ? { id: item.id, action, until } : { id: item.id, action }));
-    setOverlay(item.id, null);
+    clearOverlay(item.id, token);
     if (ok && !silent && action !== "reopen" && (item.status === "open" || item.status === "waiting")) {
       setUndo({ label: `${ACTION_LABEL[action]}: ${item.title}`, items: [{ id: item.id, prev: item.status }], at: Date.now() });
     }
     return ok;
-  }, [rpc, mutate, setOverlay]);
+  }, [rpc, mutate, setOverlay, clearOverlay]);
 
   const doUndo = useCallback(async () => {
     if (!undo) return;
     setUndo(null);
     for (const { id, prev } of undo.items) {
-      setOverlay(id, { status: prev, snoozedUntil: null });
+      const token = setOverlay(id, { status: prev, snoozedUntil: null });
       await mutate(rpc.call("pulse_action", { id, action: "reopen", restore: prev }));
-      setOverlay(id, null);
+      clearOverlay(id, token);
     }
-  }, [undo, rpc, mutate, setOverlay]);
+  }, [undo, rpc, mutate, setOverlay, clearOverlay]);
 
   const startAction = useCallback(async (item: PulseItem) => {
     setStartingIds((s) => new Set(s).add(item.id));
@@ -1234,11 +1371,7 @@ function PulsePage() {
   const shownFilters = useRef(new Set<Source>());
   for (const f of FILTERS) if (f !== "all" && counts[f]) shownFilters.current.add(f);
   const visible = filter === "all" ? items : items.filter((i) => i.source === filter);
-  const buckets: Record<Horizon, PulseItem[]> = { now: [], next: [], later: [], info: [] };
-  for (const i of visible) if (isActive(i)) buckets[horizonOf(i)].push(i);
-  // Within Later, show actionable items first, then waiting, then snoozed.
-  const laterRank = (i: PulseItem) => (i.status === "open" ? 0 : i.status === "waiting" ? 1 : 2);
-  buckets.later.sort((a, b) => laterRank(a) - laterRank(b));
+  const buckets = bucketed(visible);
   const order = HORIZONS.flatMap((h) => buckets[h.key]);
   const closed = items.filter((i) => CLOSED_STATUSES.has(i.status)).sort((a, b) => (closedAt(b) > closedAt(a) ? 1 : -1));
   const problem = snapshot ? runProblem(snapshot) : null;
@@ -1250,30 +1383,41 @@ function PulsePage() {
     requestAnimationFrame(() => board.current?.querySelector<HTMLElement>(`[data-item-id="${CSS.escape(id)}"]`)?.focus());
   }, []);
 
-  // "N ready to review" in the title bar: bring the first finished item into view.
+  // "N ready to review" in the title bar: bring the first finished item into view. The chip counts
+  // every source, so look past the source filter and drop the filter when it hides the item.
   useEffect(() => {
     const show = () => {
-      const first = order.find((i) => i.action?.status === "ready" && !i.action.seenAt);
+      const all = bucketed(items);
+      const first = HORIZONS.flatMap((h) => all[h.key]).find((i) => i.action?.status === "ready" && !i.action.seenAt);
       if (!first) return;
       if (filter !== "all" && first.source !== filter) setFilter("all");
-      focusRow(first.id);
-      requestAnimationFrame(() => board.current?.querySelector(`[data-item-id="${CSS.escape(first.id)}"]`)?.scrollIntoView({ block: "center", behavior: "smooth" }));
-      setFlashId(first.id);
-      setTimeout(() => setFlashId(null), 1600);
+      setFocusedId(first.id);
+      setFlash((f) => ({ id: first.id, n: (f?.n ?? 0) + 1 }));
+      clearTimeout(flashTimer.current);
+      flashTimer.current = setTimeout(() => setFlash(null), 1600);
     };
     window.addEventListener("pulse:show-ready", show);
     return () => window.removeEventListener("pulse:show-ready", show);
-  }, [order, filter, focusRow]);
+  }, [items, filter]);
+  // After React commits, so a row the filter was hiding is in the DOM when it is looked up.
+  useEffect(() => {
+    if (!flash) return;
+    const row = board.current?.querySelector<HTMLElement>(`[data-item-id="${CSS.escape(flash.id)}"]`);
+    row?.focus();
+    row?.scrollIntoView?.({ block: "center", behavior: "smooth" });
+  }, [flash, filter]);
 
   const clearFyis = useCallback(async (rows: PulseItem[]) => {
     const open = rows.filter((i) => i.status === "open");
     for (const i of open) leaving.current.add(i.id);
     await collapseRows(board.current, open.map((i) => i.id));
-    for (const i of open) { setOverlay(i.id, { status: "dismissed" }); leaving.current.delete(i.id); }
-    await Promise.all(open.map((i) => mutate(rpc.call("pulse_action", { id: i.id, action: "dismiss" }))));
-    for (const i of open) setOverlay(i.id, null);
-    if (open.length) setUndo({ label: `Cleared ${open.length} FYI${open.length > 1 ? "s" : ""}`, items: open.map((i) => ({ id: i.id, prev: "open" as const })), at: Date.now() });
-  }, [rpc, mutate, setOverlay]);
+    const tokens = open.map((i) => { leaving.current.delete(i.id); return setOverlay(i.id, { status: "dismissed" }); });
+    const results = await Promise.all(open.map((i) => mutate(rpc.call("pulse_action", { id: i.id, action: "dismiss" }))));
+    open.forEach((i, n) => clearOverlay(i.id, tokens[n]!));
+    // Undo only what was dismissed: a failed dismiss is back on the board already.
+    const succeeded = open.filter((_, n) => results[n]);
+    if (succeeded.length) setUndo({ label: `Cleared ${succeeded.length} FYI${succeeded.length > 1 ? "s" : ""}`, items: succeeded.map((i) => ({ id: i.id, prev: "open" as const })), at: Date.now() });
+  }, [rpc, mutate, setOverlay, clearOverlay]);
 
   /** Triage from the keyboard. Ignored while typing, inside a menu, or in a popover. */
   const onKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
@@ -1311,7 +1455,7 @@ function PulsePage() {
   const list = (rows: PulseItem[], compact = false) => (
     <ul className={`pulse-list${compact ? " pulse-list--compact" : ""}`}>
       {rows.map((i) => <ItemRow key={i.id} item={i} compact={compact} fresh={isNew(i, seenRef) && i.status !== "snoozed"}
-        focused={focusTarget === i.id} expanded={expandedId === i.id} starting={startingIds.has(i.id)} flash={flashId === i.id} rpc={rpc} tasksAvailable={!!snapshot?.tasksAvailable} unlinkAvailable={snapshot?.taskIntegrationEnabled !== false && !!(snapshot?.tasksPluginEnabled ?? snapshot?.tasksAvailable)} suggestions={snapshot?.taskSuggestions}
+        focused={focusTarget === i.id} expanded={expandedId === i.id} starting={startingIds.has(i.id)} flash={flash?.id === i.id} rpc={rpc} tasksAvailable={!!snapshot?.tasksAvailable} unlinkAvailable={snapshot?.taskIntegrationEnabled !== false && !!(snapshot?.tasksPluginEnabled ?? snapshot?.tasksAvailable)} suggestions={snapshot?.taskSuggestions}
         onFocus={() => setFocusedId(i.id)} onToggle={() => setExpandedId((id) => (id === i.id ? null : i.id))}
         onAction={(a, u) => void act(i, a, u)} onStartAction={() => void startAction(i)} onOpenAction={() => openAction(i)} />)}
     </ul>
@@ -1323,7 +1467,8 @@ function PulsePage() {
 
   return (
     <div className="pulse" ref={board} tabIndex={-1} onKeyDown={onKeyDown}>
-      {taskDialog ? <TaskDialog item={snapshot?.items.find((item) => item.id === taskDialog.item.id) ?? taskDialog.item} rpc={rpc} mode={taskDialog.mode} recommendation={taskDialog.recommendation} suggestions={snapshot?.taskSuggestions} integrationEnabled={snapshot?.taskIntegrationEnabled !== false} onClose={() => setShared({ taskDialog: null })} restoreFocus={() => { const trigger = taskDialog.trigger; if (trigger?.isConnected) trigger.focus(); else board.current?.focus(); }} /> : null}
+      {/* On document.body: bb's split panes isolate their stacking, which would trap a fixed overlay inside the pane. */}
+      {taskDialog ? createPortal(<TaskDialog item={snapshot?.items.find((item) => item.id === taskDialog.item.id) ?? taskDialog.item} rpc={rpc} mode={taskDialog.mode} recommendation={taskDialog.recommendation} suggestions={snapshot?.taskSuggestions} integrationEnabled={snapshot?.taskIntegrationEnabled !== false} onClose={() => setShared({ taskDialog: null })} restoreFocus={() => { const trigger = taskDialog.trigger; if (trigger?.isConnected) trigger.focus(); else board.current?.focus(); }} />, document.body) : null}
       <div className="pulse__inner" inert={!!taskDialog}>
         <header className="pulse-top">
           <nav className="pulse-filters" aria-label="Filter by source">
@@ -1342,7 +1487,7 @@ function PulsePage() {
                 {(close) => <RunLogPopover snapshot={snapshot} onOpenThread={(id) => { close(); navigate.toThread(id); }} />}
               </HeaderPopover>
               <HeaderPopover icon="pulse-more" label="More actions" short="More">
-                {(close) => <MoreMenu closed={closed} onReopen={(i) => void act(i, "reopen")} onShortcuts={() => { close(); setShortcuts(true); }} />}
+                {(close) => <MoreMenu closed={closed} onReopen={(i) => void act(i, "reopen")} onShortcuts={() => { close(false); setShortcuts(true); }} />}
               </HeaderPopover>
             </div>
           ) : null}
@@ -1414,11 +1559,12 @@ function PulsePage() {
           ) : null}
         </div></div>
 
-        {shortcuts ? (
+        {shortcuts ? createPortal(
           <div className="pulse-shortcuts" role="dialog" aria-label="Keyboard shortcuts">
-            <div className="pulse-pop__head"><h3>Keyboard shortcuts</h3><button type="button" className="pulse-link pulse-shortcuts__close" onClick={() => setShortcuts(false)}>Close</button></div>
+            <div className="pulse-pop__head"><h3>Keyboard shortcuts</h3><button ref={shortcutsClose} type="button" className="pulse-link pulse-shortcuts__close" onClick={() => setShortcuts(false)}>Close</button></div>
             <dl>{SHORTCUTS.map(([k, v]) => <div key={k}><dt><kbd>{k}</kbd></dt><dd>{v}</dd></div>)}</dl>
-          </div>
+          </div>,
+          document.body,
         ) : null}
       </div>
     </div>

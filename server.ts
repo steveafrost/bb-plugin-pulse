@@ -117,7 +117,7 @@ export const rpcContract = defineRpcContract({
   pulse_model_get: { input: z.null(), output: captureModelSchema },
   pulse_model_set: { input: captureModelSchema, output: captureModelSchema },
   pulse_seen: { input: z.null(), output: z.any() },
-  pulse_run_now: { input: z.object({ run: z.enum(["hourly", "daily", "weekly"]) }), output: z.object({ threadId: z.string() }) },
+  pulse_run_now: { input: z.object({ run: z.enum(["hourly", "daily", "weekly"]) }), output: z.object({ threadId: z.string(), sent: z.boolean(), reason: z.string().optional() }) },
   pulse_set_run_enabled: { input: z.object({ run: z.enum(["hourly", "daily", "weekly"]), enabled: z.boolean() }), output: z.any() },
   pulse_start_action: { input: z.object({ id: z.string().min(3).max(400) }), output: z.any() },
   pulse_action_seen: { input: z.object({ id: z.string().min(3).max(400) }), output: z.any() },
@@ -409,7 +409,7 @@ export default async function plugin(bb: BbPluginApi) {
     }
   };
 
-  type ThreadInfo = { status?: string; createdAt?: number; visibility?: string; queuedMessageCount?: number };
+  type ThreadInfo = { status?: string; createdAt?: number; visibility?: string; queuedMessageCount?: number; providerId?: string };
   type Probe = { state: "ok" | "dead" | "unknown"; thread?: ThreadInfo };
   /**
    * Whether a run thread can still receive a message. "dead" means the host answered definitively
@@ -561,7 +561,13 @@ export default async function plugin(bb: BbPluginApi) {
     ...(config.permissionMode ? { permissionMode: config.permissionMode } : {}),
   });
 
-  const runStarting = new Set<RunName>();
+  /** What a run start did: `sent` is false when the thread was left alone, and `reason` says why. */
+  type RunStart = { threadId: string; sent: boolean; reason?: string };
+  /**
+   * The end of each run's start queue. Two starts of one run (a tick and a click, or two clicks)
+   * would otherwise read and change the same thread queue and dispatch history at once.
+   */
+  const runTail = new Map<RunName, Promise<unknown>>();
   /**
    * A run thread is hidden from bb's thread list. It stays alive and sendable —
    * hidden is not archived, and archiving the *current* thread is exactly what wedged runs before.
@@ -657,8 +663,18 @@ export default async function plugin(bb: BbPluginApi) {
       return !(kind === "time" && r.payload?.kind === "retry" && removableRow(r, name, pinned));
     });
 
+  /** Start a run, after any start of the same run that is still in flight. */
+  function startRun(name: RunName, trigger: "schedule" | "manual" | "catch-up"): Promise<RunStart> {
+    const run = (runTail.get(name) ?? Promise.resolve()).then(() => dispatchRun(name, trigger));
+    const tail = run.catch(() => undefined).finally(() => {
+      if (runTail.get(name) === tail) runTail.delete(name);
+    });
+    runTail.set(name, tail);
+    return run;
+  }
+
   /** Send a run's prompt to its thread (created on first run, replaced once a day). */
-  async function startRun(name: RunName, trigger: "schedule" | "manual" | "catch-up"): Promise<string> {
+  async function dispatchRun(name: RunName, trigger: "schedule" | "manual" | "catch-up"): Promise<RunStart> {
     if (!config.projectId) throw new Error("Choose a project in Pulse settings first");
     captureModel = normalizeCaptureModel(await bb.storage.kv.get(CAPTURE_MODEL_KEY));
     const startedAt = new Date();
@@ -678,10 +694,10 @@ export default async function plugin(bb: BbPluginApi) {
        * Leave the thread alone and record why. Sending through an uncleared or unreadable queue
        * would run the window twice; the next tick can retry once the queue is readable.
        */
-      const skipped = async (error: string) => {
+      const skipped = async (error: string): Promise<RunStart> => {
         bb.log.warn(`${name} run ${error} (${id})`);
         await recordFailure(name, { at, error, threadId: id });
-        return id;
+        return { threadId: id, sent: false, reason: error };
       };
       // bb only drains a thread's queue when a turn ends, so a queue on a thread that has stopped
       // (on an error, or idle) never moves. Counting it as busy would refresh the same queued
@@ -700,8 +716,9 @@ export default async function plugin(bb: BbPluginApi) {
         if (waiting) {
           // bb will deliver this row on its own, so the run is waiting, not stranded. Leaving it
           // and not sending keeps one prompt per thread; the next tick checks again.
+          const reason = `waiting: the ${RUN_LABEL[name]} thread has a queued message waiting on ${waiting.waitingOn!.kind}`;
           bb.log.info(`${name} run waits: ${id} has a queued message waiting on ${waiting.waitingOn!.kind}`);
-          return id;
+          return { threadId: id, sent: false, reason };
         }
         // Drop Pulse's own stranded prompts (and, on its own threads, pending retries) so they
         // can't fire later on top of this run. Anything else in the queue is the user's.
@@ -711,10 +728,13 @@ export default async function plugin(bb: BbPluginApi) {
         if (dropped) return skipped(dropped);
       }
       const old = !!thread?.createdAt && Date.now() - stamp(thread.createdAt) > ROTATE_MS;
-      if (!pinned && !busy && !othersQueued && (old || status === "error")) {
+      // The capture model setting moved to another provider: this thread cannot run its model ids.
+      const foreign = !!captureModel.providerId && !!thread?.providerId && thread.providerId !== captureModel.providerId;
+      if (!pinned && !busy && !othersQueued && (old || status === "error" || foreign)) {
         // State lives in the store and memory files, not the thread; a day-old thread only adds
         // context to resume, compact and time out on, and a thread that stopped on an error
-        // (often a failed compaction) tends to fail again. Start fresh and retire this one below.
+        // (often a failed compaction) tends to fail again. A thread on another provider cannot
+        // take the chosen model. Start fresh and retire this one below.
         retire = id;
         break;
       }
@@ -725,10 +745,7 @@ export default async function plugin(bb: BbPluginApi) {
           const since = activeSince.get(id) ?? stamp((await dispatches(name)).at(-1)?.at);
           if (Number.isFinite(since) && Date.now() - since > STUCK_MS) {
             const minutes = Math.round((Date.now() - since) / MINUTE);
-            const error = `skipped: the ${RUN_LABEL[name]} thread has been busy for ${minutes} min`;
-            bb.log.warn(`${name} run ${error} (${id})`);
-            await recordFailure(name, { at, error, threadId: id });
-            return id;
+            return skipped(`skipped: the ${RUN_LABEL[name]} thread has been busy for ${minutes} min`);
           }
         }
         const list = await rows();
@@ -749,7 +766,7 @@ export default async function plugin(bb: BbPluginApi) {
             await bb.sdk.threads.queuedMessages.update({ threadId: id, queuedMessageId: row.id, expectedUpdatedAt: row.updatedAt, input });
             await recordDispatch(name, { at, threadId: id, trigger }, { replace: true });
             bb.log.info(`${trigger} ${name} run → ${id} (replaced the run already queued there)`);
-            return id;
+            return { threadId: id, sent: true };
           } catch (error) {
             // The row changed or started draining under us. Sending a fresh prompt now could run
             // the window twice, so send only once the row is confirmed gone.
@@ -760,7 +777,15 @@ export default async function plugin(bb: BbPluginApi) {
           }
         }
       }
-      const { providerId: _providerId, ...sendExecution } = execution();
+      const { providerId: _providerId, ...ownExecution } = execution();
+      let sendExecution: Omit<ReturnType<typeof execution>, "providerId"> = ownExecution;
+      if (foreign) {
+        // A kept thread (pinned, busy, or holding someone's queued message) stays on its own
+        // provider, which does not know the other provider's model id or reasoning levels.
+        const { model: _model, reasoningLevel: _reasoningLevel, ...rest } = ownExecution;
+        sendExecution = rest;
+        bb.log.warn(`${name} run thread ${id} runs on ${thread!.providerId}, not ${captureModel.providerId}; sending without the capture model`);
+      }
       const sources = Object.fromEntries(Object.keys(sendExecution).map((k) => [k, "explicit" as const]));
       try {
         await bb.sdk.threads.send({
@@ -773,7 +798,7 @@ export default async function plugin(bb: BbPluginApi) {
         await recordDispatch(name, { at, threadId: id, trigger });
         bb.log.info(`${trigger} ${name} run → ${id}`);
         if (!pinned) void hideRunThread(name, id, thread);
-        return id;
+        return { threadId: id, sent: true };
       } catch (cause) {
         // The thread died between the probe above and this send (archived, deleted, or its
         // environment reclaimed). Retrying the same id can only fail again.
@@ -790,36 +815,30 @@ export default async function plugin(bb: BbPluginApi) {
         }
       }
     }
-    if (runStarting.has(name)) throw new Error(`The ${name} thread is already being created`);
-    runStarting.add(name);
-    try {
-      const sectionId = await sectionIdFor();
-      const spawnExecution = execution();
-      const spawnSources = Object.fromEntries(Object.keys(spawnExecution).map((k) => [k, "explicit" as const]));
-      const thread = await bb.sdk.threads.spawn({
-        projectId: config.projectId,
-        ...(sectionId ? { sectionId } : {}),
-        environment: { type: "project-default" },
-        title: `Pulse ${RUN_LABEL[name]}`,
-        prompt: text,
-        visibility: RUN_THREAD_VISIBILITY,
-        ...spawnExecution,
-        ...(Object.keys(spawnSources).length ? { executionInputSources: spawnSources } : {}),
-        pluginMetadata: { pulseRun: name },
-      });
-      await rememberRunThread(name, thread.id);
-      await recordDispatch(name, { at, threadId: thread.id, trigger });
-      bb.log.info(`${trigger} ${name} run → new thread ${thread.id}`);
-      if (retire) {
-        // Checked again just before the archive: the settings can change while the replacement
-        // spawns, and the thread may have taken work in the meantime.
-        await retireRunThread(name, retire);
-      }
-      publish();
-      return thread.id;
-    } finally {
-      runStarting.delete(name);
+    const sectionId = await sectionIdFor();
+    const spawnExecution = execution();
+    const spawnSources = Object.fromEntries(Object.keys(spawnExecution).map((k) => [k, "explicit" as const]));
+    const thread = await bb.sdk.threads.spawn({
+      projectId: config.projectId,
+      ...(sectionId ? { sectionId } : {}),
+      environment: { type: "project-default" },
+      title: `Pulse ${RUN_LABEL[name]}`,
+      prompt: text,
+      visibility: RUN_THREAD_VISIBILITY,
+      ...spawnExecution,
+      ...(Object.keys(spawnSources).length ? { executionInputSources: spawnSources } : {}),
+      pluginMetadata: { pulseRun: name },
+    });
+    await rememberRunThread(name, thread.id);
+    await recordDispatch(name, { at, threadId: thread.id, trigger });
+    bb.log.info(`${trigger} ${name} run → new thread ${thread.id}`);
+    if (retire) {
+      // Checked again just before the archive: the settings can change while the replacement
+      // spawns, and the thread may have taken work in the meantime.
+      await retireRunThread(name, retire);
     }
+    publish();
+    return { threadId: thread.id, sent: true };
   }
 
   /**
@@ -1034,6 +1053,12 @@ export default async function plugin(bb: BbPluginApi) {
       actionThreads = null;
       publish();
     });
+    // An FSWatcher error with no listener is an uncaught exception (the directory was removed, say).
+    watcher.on("error", (error) => {
+      bb.log.warn(`store watch error for ${home}: ${message(error)}`);
+      try { watcher?.close(); } catch { /* already closed */ }
+      watcher = undefined;
+    });
   } catch (error) {
     bb.log.warn(`cannot watch ${home}: ${message(error)}`);
   }
@@ -1077,7 +1102,7 @@ export default async function plugin(bb: BbPluginApi) {
       store.markSeen(undefined, home);
       return fullSnapshot();
     },
-    pulse_run_now: async ({ run: name }) => ({ threadId: await startRun(name, "manual") }),
+    pulse_run_now: ({ run: name }) => startRun(name, "manual"),
     pulse_set_run_enabled: async ({ run: name, enabled }) => {
       await bb.storage.kv.set(pausedKey(name), !enabled);
       publish();
@@ -1173,11 +1198,16 @@ export default async function plugin(bb: BbPluginApi) {
   const itemForThread = (threadId: string) => store.actionItems(null, home).find((i) => i.action?.threadId === threadId);
   const settle = (threadId: string, status: ActionStatus, summary?: string | null) => {
     if (!isActionThread(threadId)) return;
-    const item = itemForThread(threadId);
-    if (!item || item.action?.status === status) return;
-    store.setActionStatus(item.id, status, { threadId, summary, by: "pulse" }, home);
-    bb.log.info(`action ${item.id} (${threadId}) → ${status}`);
-    publish();
+    // Called from thread events and the reconcile loop: a store error must not escape either.
+    try {
+      const item = itemForThread(threadId);
+      if (!item || item.action?.status === status) return;
+      store.setActionStatus(item.id, status, { threadId, summary, by: "pulse" }, home);
+      bb.log.info(`action ${item.id} (${threadId}) → ${status}`);
+      publish();
+    } catch (error) {
+      bb.log.warn(`action settle ${threadId}: ${message(error)}`);
+    }
   };
   bb.events.on("thread.idle", ({ thread, lastAssistantText }) => {
     activeSince.delete(thread.id);
@@ -1258,12 +1288,13 @@ export default async function plugin(bb: BbPluginApi) {
       await catchUp().catch((error) => bb.log.warn(`catch-up: ${message(error)}`));
       while (!signal.aborted) {
         housekeep();
-        await reconcile();
+        await reconcile().catch((error) => bb.log.warn(`action reconcile: ${message(error)}`));
         await tasks.reconcile(signal).catch((error) => bb.log.warn(`task reconcile: ${message(error)}`));
         if (signal.aborted) break;
         await new Promise<void>((resolve) => {
-          const t = setTimeout(resolve, RECONCILE_MS);
-          signal.addEventListener("abort", () => { clearTimeout(t); resolve(); }, { once: true });
+          const onAbort = () => { clearTimeout(t); resolve(); };
+          const t = setTimeout(() => { signal.removeEventListener("abort", onAbort); resolve(); }, RECONCILE_MS);
+          signal.addEventListener("abort", onAbort, { once: true });
         });
       }
     },
