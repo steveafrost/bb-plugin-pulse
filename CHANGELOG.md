@@ -2,6 +2,17 @@
 
 Notable changes to Pulse, newest first. Source releases are tagged `vX.Y.Z`.
 
+## 0.1.31
+
+### Fixed
+
+- Skill rules split only on the first two `|`, so regex alternations (e.g. `foo|bar`, `(a|b)`) no longer truncate or fail to compile.
+- Log and recover from store errors in `action-reconcile` and `settle()`, remove the sleep timer's `AbortSignal` listener when it fires, and handle `FSWatcher` errors.
+- Rotate unpinned capture run threads when the capture provider changes, and omit incompatible `model`/`reasoningLevel` when reusing a thread on another provider.
+- Serialize overlapping `startRun` calls per schedule, disable per-run `Run` buttons while a manual start is in flight, and stop the `Updating…` spinner when a run skips, waits, or records a failure.
+- Navigate linked tasks with `pushState` + `popstate` instead of reloading the BB window.
+- Fix panel lifecycle and UI bugs: clear recovered snapshot fetch errors without wiping action errors, keep the snapshot returned by unmount `pulse_seen`, cancel refetch/retry timers and close `TaskDialog` on unmount, portal `TaskDialog` and Keyboard shortcuts onto `document.body`, look past source filters for `N ready to review`, guard `clearFyis` Undo and overlapping optimistic overlays, ignore unrelated scrolls and clamp width in `HeaderPopover`, prevent clicks/text selection inside expanded details from collapsing cards, clear stale Quick Actions recommendations on reopen, flip bottom-edge item menus upward at full opacity, style the `Disable Task integration` button, prevent orphan line wraps in Run/Snooze menus, focus the Keyboard shortcuts dialog instead of refocusing `More`, and preserve BB's `page-header` container name and split-pane `Close pane` button.
+
 ## 0.1.30
 
 - Deduplicate scheduled runs and startup catch-up so BB 0.51 overdue schedule firing does not race or run the same tick twice.
