@@ -147,7 +147,7 @@ export function TaskIntegrationSettings() {
       ) : null}
 
       {state && !state.tasksPluginEnabled && state.enabled ? (
-        <button type="button" disabled={saving} onClick={() => { void save({ enabled: false }); }}>Disable Task integration</button>
+        <button type="button" className="task-settings__btn" style={{ alignSelf: "flex-start" }} disabled={saving} onClick={() => { void save({ enabled: false }); }}>Disable Task integration</button>
       ) : null}
 
       {state && state.tasksPluginEnabled ? (

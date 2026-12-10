@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 
 export type Fn = (...args: any[]) => any;
-type Thread = { id: string; status: string; createdAt: number; archivedAt: number | null; deletedAt: number | null; visibility: string; queuedMessageCount?: number };
+type Thread = { id: string; status: string; createdAt: number; archivedAt: number | null; deletedAt: number | null; visibility: string; queuedMessageCount?: number; providerId?: string };
 /** A row in a thread's queue, shaped like the host's (ThreadQueuedMessage). */
 export type QueuedRow = {
   id: string; updatedAt: number;

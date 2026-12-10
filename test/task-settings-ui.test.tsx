@@ -84,7 +84,10 @@ test("missing Tasks keeps the toggle hidden but allows disabling saved integrati
   try {
     await flush();
     assert.equal(slot.queryAllByRole("switch").length, 0);
-    fireEvent.click(slot.getByRole("button", { name: "Disable Task integration" }));
+    const disable = slot.getByRole("button", { name: "Disable Task integration" });
+    assert.equal(disable.classList.contains("task-settings__btn"), true, "styled like the other settings buttons");
+    assert.equal(disable.style.alignSelf, "flex-start", "not stretched across the settings column");
+    fireEvent.click(disable);
     await flush();
     assert.deepEqual(updates, [{ enabled: false }]);
     assert.equal(state().enabled, false);

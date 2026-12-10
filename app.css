@@ -1,6 +1,7 @@
 /* Pulse panel. Colours come from bb theme variables so it follows any theme. */
 
-.pulse, .pulse-hdr, .pulse-pop {
+/* The task dialog and the shortcut list render on document.body, outside .pulse. */
+.pulse, .pulse-hdr, .pulse-pop, .pulse-task-overlay, .pulse-shortcuts {
   --p-text: var(--ink, var(--foreground));
   --p-muted: var(--muted-foreground);
   --p-faint: var(--subtle-foreground, var(--muted-foreground));
@@ -26,8 +27,11 @@
   font-family: var(--font-sans, -apple-system, sans-serif);
   font-size: var(--text-sm, 0.8125rem);
 }
-.pulse *, .pulse *::before, .pulse *::after { box-sizing: border-box; }
-.pulse__inner { container-type: inline-size; max-width: 880px; margin: 0 auto; padding: 16px 24px 48px; display: flex; flex-direction: column; gap: 28px; }
+.pulse *, .pulse *::before, .pulse *::after,
+.pulse-task-overlay *, .pulse-task-overlay *::before, .pulse-task-overlay *::after,
+.pulse-shortcuts, .pulse-shortcuts *, .pulse-shortcuts *::before, .pulse-shortcuts *::after { box-sizing: border-box; }
+.pulse-task-overlay, .pulse-shortcuts { color: var(--p-text); font-family: var(--font-sans, -apple-system, sans-serif); font-size: var(--text-sm, 0.8125rem); }
+.pulse__inner { max-width: 880px; margin: 0 auto; padding: 16px 24px 48px; display: flex; flex-direction: column; gap: 28px; }
 
 .pulse h1 { font-size: 1.15rem; font-weight: 600; margin: 0; }
 .pulse h2 { font-size: 1rem; font-weight: 600; margin: 0; letter-spacing: -0.005em; color: var(--p-text); }
@@ -37,7 +41,8 @@
 .pulse-top__actions { display: flex; align-items: center; gap: 2px; flex: none; margin-right: -6px; } /* glyph edge flush with the cards */
 /* Narrow pane: drop "Updated Xm ago" from the title bar (the Run now menu still shows each run's time).
    A container query on Pulse's own title bar, so it tracks the pane, not the window. */
-header:has(.pulse-hdr) { container: pulse-bar / inline-size; }
+/* bb names this header's container "page-header" for its own queries: add a name, don't replace it. */
+header:has(.pulse-hdr) { container-name: page-header pulse-bar; container-type: inline-size; }
 @container pulse-bar (max-width: 760px) { .pulse-capture__when:not(.pulse-capture__when--busy):not(.pulse-capture--fail) { display: none; } }
 
 
@@ -86,7 +91,8 @@ header:has(.pulse-hdr) { container: pulse-bar / inline-size; }
 .pulse-item__meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 0.74rem; margin-top: 2px; }
 /* Resting actions stay readable (0.55 was 1.8:1 in light); full strength on hover or focus. */
 .pulse-item__actions { flex: none; display: flex; gap: 2px; margin: -3px -4px 0 0; align-items: center; opacity: 0.8; transition: opacity 120ms; }
-.pulse-item:hover .pulse-item__actions, .pulse-item:focus-within .pulse-item__actions { opacity: 1; }
+/* An open menu keeps them at full strength too: below 1 the group is a stacking context that fades the menu with it. */
+.pulse-item:hover .pulse-item__actions, .pulse-item:focus-within .pulse-item__actions, .pulse-item:has([aria-expanded="true"]) .pulse-item__actions { opacity: 1; }
 
 .pulse-tag { padding: 0 6px; border-radius: var(--p-radius-sm); background: var(--p-fill); color: var(--p-muted); line-height: 1.6; }
 .pulse-tag--high { color: var(--p-fail); }
@@ -127,10 +133,14 @@ header:has(.pulse-hdr) { container: pulse-bar / inline-size; }
 
 .pulse-menu { position: relative; }
 .pulse-menu__list {
-  position: absolute; right: 0; top: calc(100% + 4px); z-index: 10; min-width: 150px; padding: 4px;
+  position: absolute; right: 0; top: calc(100% + 4px); z-index: 10; min-width: 150px; max-width: calc(100vw - 16px); padding: 4px;
   display: flex; flex-direction: column; border: 1px solid var(--p-line); border-radius: var(--p-radius);
   background: var(--p-surface); box-shadow: 0 6px 24px rgb(0 0 0 / 0.18);
 }
+/* Near the bottom edge the list opens above its button (set by useMenu). */
+.pulse-menu__list--up { top: auto; bottom: calc(100% + 4px); }
+.pulse-snooze-menu { min-width: 196px; }
+.pulse-snooze-menu > .pulse-menu__item { white-space: nowrap; }
 .pulse-menu__item { all: unset; cursor: pointer; padding: 5px 8px; border-radius: var(--p-radius-sm); }
 .pulse-menu__item:hover, .pulse-menu__item:focus-visible { background: var(--p-fill); }
 
@@ -148,11 +158,11 @@ header:has(.pulse-hdr) { container: pulse-bar / inline-size; }
 .pulse-split__main { border-top-right-radius: 0; border-bottom-right-radius: 0; }
 .pulse-split__more { position: relative; border-top-left-radius: 0; border-bottom-left-radius: 0; border-left: none; padding: 3px 6px; }
 .pulse-split__warn { position: absolute; top: 2px; right: 2px; width: 6px; height: 6px; border-radius: 50%; background: var(--p-warn-fill); }
-.pulse-runs-menu { min-width: 340px; gap: 2px; }
+.pulse-runs-menu { min-width: min(390px, calc(100vw - 16px)); gap: 2px; }
 .pulse-runs-menu__row { display: flex; align-items: center; gap: 6px; padding-right: 4px; }
 .pulse-runs-menu__main { flex: 1; display: flex; flex-direction: column; gap: 1px; }
 .pulse-runs-menu__name { font-weight: 600; }
-.pulse-runs-menu__meta { font-size: 0.74rem; max-width: 300px; overflow-wrap: anywhere; }
+.pulse-runs-menu__meta { font-size: 0.74rem; overflow-wrap: anywhere; }
 .pulse-menu__sep { height: 1px; margin: 4px 2px; background: var(--p-line); }
 
 /* Title-bar capture status and Run now (navPanel headerContent). */
@@ -276,8 +286,10 @@ header:has(.pulse-hdr) { container: pulse-bar / inline-size; }
 
 /* bb's "Close pane" × has no use on Pulse's single-pane board and the SDK has no
    opt-out, so hide it only in the title bar that holds
-   Pulse's header content. */
-:has(> * > .pulse-hdr) > button[aria-label="Close pane"] {
+   Pulse's header content. In a split view the × is the only way to close this pane, so it
+   stays: bb 0.51 gives split-pane headers a z-[21] class and single-pane headers no z- class. */
+header:not([class*="z-"]):has(> * > .pulse-hdr) > button[aria-label="Close pane"],
+header:not([class*="z-"]) :has(> * > .pulse-hdr) > button[aria-label="Close pane"] {
   display: none;
 }
 
@@ -300,7 +312,7 @@ header:has(.pulse-hdr) { container: pulse-bar / inline-size; }
 .pulse-list > .pulse-item.pulse-item--fresh { border-color: color-mix(in oklab, light-dark(#1e66f5, #89b4fa) 45%, var(--p-line)); }
 
 /* Quick actions menu (sparkle): copy prepared text and/or open the source. */
-.pulse-menu__list.pulse-quick { width: 300px; gap: 2px; }
+.pulse-menu__list.pulse-quick { width: 300px; max-width: calc(100vw - 16px); gap: 2px; }
 .pulse-quick__item { display: flex; flex-direction: column; gap: 1px; padding: 6px 8px; color: var(--p-text); text-decoration: none; }
 .pulse-quick__label { font-size: 0.82rem; font-weight: 500; }
 .pulse-quick__hint { font-size: 0.7rem; color: var(--p-faint); overflow-wrap: anywhere; }
@@ -351,7 +363,7 @@ header:has(.pulse-hdr) { container: pulse-bar / inline-size; }
 .pulse-shortcuts dl { margin: 6px 4px 0; display: flex; flex-direction: column; gap: 4px; }
 .pulse-shortcuts dl > div { display: grid; grid-template-columns: 70px 1fr; gap: 8px; align-items: baseline; }
 .pulse-shortcuts dt, .pulse-shortcuts dd { margin: 0; }
-.pulse kbd { font-family: var(--font-mono, ui-monospace, monospace); font-size: 0.75rem; padding: 0 5px; border-radius: 4px; border: 1px solid var(--p-line); background: var(--p-fill); }
+.pulse kbd, .pulse-shortcuts kbd { font-family: var(--font-mono, ui-monospace, monospace); font-size: 0.75rem; padding: 0 5px; border-radius: 4px; border: 1px solid var(--p-line); background: var(--p-fill); }
 
 /* Custom snooze time, Run Log controls, setup notes. */
 .pulse-snooze-custom { display: flex; gap: 6px; align-items: center; padding: 4px 4px 2px; }
