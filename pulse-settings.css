@@ -1,0 +1,215 @@
+/* Pulse settings sections. BB theme variables only: these cards render inside bb's own
+   settings page, so they follow the theme and share no Pulse-only tokens. The card and its
+   hairline rows follow the rhythm of bb's native settings list. Task integration
+   (components/task-settings.tsx) uses the same classes. */
+
+.pulse-settings {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  border: 1px solid var(--border-seam, var(--border));
+  border-radius: var(--radius-lg, 0.5rem);
+  background: var(--surface-recessed, var(--card));
+  font-family: var(--font-sans, -apple-system, sans-serif);
+  font-size: var(--text-sm, 0.8125rem);
+  color: var(--ink, var(--foreground));
+}
+.pulse-settings > * + *,
+.pulse-settings__panel > * + * { border-top: 1px solid var(--border); }
+
+/* Rows */
+.pulse-settings__row { display: flex; flex-direction: column; gap: 8px; padding: 12px 14px; }
+.pulse-settings__head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 16px;
+}
+.pulse-settings__text { display: flex; flex: 1 1 220px; flex-direction: column; gap: 2px; min-width: 0; }
+.pulse-settings__label { font-weight: 500; line-height: 1.4; }
+label.pulse-settings__label { cursor: pointer; }
+.pulse-settings__description { margin: 0; color: var(--muted-foreground); line-height: 1.4; }
+.pulse-settings__control {
+  display: flex;
+  flex: 0 1 auto;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  min-width: 0;
+  max-width: 100%;
+}
+.pulse-settings__body { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.pulse-settings__body:empty { display: none; }
+.pulse-settings__field { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.pulse-settings__inline { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0; }
+.pulse-settings__inline > .pulse-settings__input { flex: 1 1 180px; width: auto; }
+.pulse-settings__control .pulse-settings__input { width: 220px; max-width: 100%; }
+.pulse-settings__sublabel { color: var(--muted-foreground); font-size: var(--text-xs, 0.75rem); }
+.pulse-settings__sr {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+/* Text */
+.pulse-settings__status { margin: 0; padding: 12px 14px; color: var(--muted-foreground); }
+.pulse-settings__message { margin: 0; padding: 10px 14px; line-height: 1.4; }
+.pulse-settings__message--error,
+.pulse-settings__field-error { color: var(--destructive-text, var(--destructive)); }
+.pulse-settings__field-error { margin: 0; font-size: var(--text-xs, 0.75rem); line-height: 1.4; }
+.pulse-settings__hint { margin-right: auto; color: var(--muted-foreground); font-size: var(--text-xs, 0.75rem); }
+.pulse-settings__notice {
+  margin: 0;
+  padding: 8px 14px;
+  background: var(--muted);
+  color: var(--warning-text, var(--muted-foreground));
+  font-size: var(--text-xs, 0.75rem);
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+.pulse-settings__body > .pulse-settings__notice { padding: 6px 10px; border-radius: var(--radius-md, 0.375rem); }
+.pulse-settings__notice--error { color: var(--destructive-text, var(--destructive)); }
+.pulse-settings__notice code { font-family: var(--font-mono, ui-monospace, monospace); }
+.pulse-settings__warnings {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  color: var(--warning-text, var(--muted-foreground));
+  font-size: var(--text-xs, 0.75rem);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.pulse-settings__guide {
+  margin: 0;
+  padding: 12px 14px;
+  color: var(--muted-foreground);
+  line-height: 1.4;
+}
+
+/* Inputs */
+.pulse-settings__input {
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  padding: 5px 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md, 0.375rem);
+  background: var(--background, var(--canvas));
+  color: var(--ink, var(--foreground));
+  font: inherit;
+  line-height: 1.4;
+}
+.pulse-settings__input::placeholder { color: var(--muted-foreground); opacity: 0.8; }
+/* No ligatures: a cron's `*` and `-` must read as the characters they are. */
+.pulse-settings__input--mono {
+  padding-block: 6px;
+  font-family: var(--font-mono, ui-monospace, monospace);
+  font-size: var(--text-xs, 0.75rem);
+  font-variant-ligatures: none;
+  font-feature-settings: "liga" 0, "calt" 0;
+}
+.pulse-settings__input--area { display: block; resize: vertical; min-height: 3.5em; }
+.pulse-settings__input--select { width: auto; padding-right: 24px; cursor: pointer; }
+.pulse-settings__input[aria-invalid="true"] { border-color: var(--destructive-text, var(--destructive)); }
+.pulse-settings__input:disabled { opacity: 0.5; cursor: default; }
+.pulse-settings__input:focus-visible { outline: 2px solid var(--primary); outline-offset: 1px; }
+
+.pulse-settings__actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px; }
+.pulse-settings__actions:empty { display: none; }
+
+.pulse-settings__btn {
+  flex: none;
+  padding: 5px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md, 0.375rem);
+  background: var(--card, var(--background));
+  color: var(--ink, var(--foreground));
+  font: inherit;
+  line-height: 1.4;
+  cursor: pointer;
+}
+.pulse-settings__btn:hover:not(:disabled) { background: var(--muted); }
+.pulse-settings__btn--primary { border-color: var(--primary); background: var(--primary); color: var(--primary-foreground); }
+.pulse-settings__btn--primary:hover:not(:disabled) { background: var(--primary); opacity: 0.9; }
+.pulse-settings__btn:disabled { opacity: 0.5; cursor: default; }
+.pulse-settings__btn:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
+
+/* Switch */
+.pulse-settings__switch {
+  flex: none;
+  position: relative;
+  width: 36px;
+  height: 20px;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--muted);
+  cursor: pointer;
+  transition: background 120ms ease, border-color 120ms ease;
+}
+.pulse-settings__switch--on { background: var(--primary); border-color: var(--primary); }
+.pulse-settings__switch:disabled { opacity: 0.5; cursor: default; }
+.pulse-settings__switch:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
+.pulse-settings__thumb {
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 14px;
+  height: 14px;
+  border-radius: 999px;
+  background: var(--background, var(--canvas));
+  box-shadow: 0 1px 2px rgb(0 0 0 / 20%);
+  transition: transform 120ms ease;
+}
+.pulse-settings__switch--on .pulse-settings__thumb { transform: translateX(16px); }
+
+/* Advanced disclosure */
+.pulse-settings__disclosure {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 12px 14px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.pulse-settings__disclosure:hover { background: var(--muted); }
+.pulse-settings__disclosure:focus-visible { outline: 2px solid var(--primary); outline-offset: -2px; }
+.pulse-settings__chevron { flex: none; width: 14px; height: 14px; color: var(--muted-foreground); transition: transform 120ms ease; }
+.pulse-settings__disclosure[aria-expanded="true"] .pulse-settings__chevron { transform: rotate(90deg); }
+.pulse-settings__pill {
+  margin-left: auto;
+  padding: 1px 8px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  color: var(--muted-foreground);
+  font-size: var(--text-xs, 0.75rem);
+  line-height: 1.5;
+  white-space: nowrap;
+}
+.pulse-settings__pill--on { border-color: var(--primary); color: var(--ink, var(--foreground)); }
+.pulse-settings__panel { display: flex; flex-direction: column; }
+
+/* Pinned run threads */
+.pulse-settings__pins { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+.pulse-settings__pin { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+
+@media (max-width: 560px) {
+  .pulse-settings__pins { grid-template-columns: minmax(0, 1fr); }
+  .pulse-settings__control .pulse-settings__input { width: 100%; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pulse-settings__switch,
+  .pulse-settings__thumb,
+  .pulse-settings__chevron { transition: none; }
+}

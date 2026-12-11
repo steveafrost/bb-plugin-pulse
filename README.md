@@ -35,15 +35,18 @@ store; the panel sorts them into **Now**, **Next**, **Later** and **Nice to Know
 
 1. Install, then open **Settings › Plugins › Pulse**.
 2. Pick a **project** for the run and agent threads.
-3. Say **how agents reach Slack, Gmail and Calendar** on your machine (MCP servers, CLIs or other
-   plugins). Pulse has no connectors of its own; it relies on the tools your agents already have.
+3. In **Sources and prompts**, say how agents reach Slack, Gmail and Calendar on your machine (MCP
+   servers, CLIs or other plugins). Pulse has no connectors of its own; it relies on the tools your
+   agents already have.
    [Source recipes](docs/sources/) has tested, copy-pasteable text for
    [iCloud](docs/sources/icloud.md), [Google Workspace](docs/sources/google.md) and
    [Microsoft 365](docs/sources/microsoft.md), plus the ID-prefix and read-only rules that apply to
    any provider.
-4. Optional: your first name, house rules, a provider, model and reasoning level in **Capture run model**, and **permission mode** for
-   runs, the three schedules, a time zone, a store directory, a sidebar section, existing threads
-   to pin runs to, and skill rules for agent threads (`skill-name | why | regex`, one per line).
+4. Optional: your first name; house rules in **Sources and prompts**; the model, permission mode,
+   three schedules and time zone in **Capture runs** (a run's switch turns it off, and its cron
+   field shows while it is on); and, under **Advanced**, a sidebar section, skill rules for agent
+   threads (`skill-name | why | regex`, one per line), a store directory and existing threads to pin
+   runs to.
 5. `bb plugin reload pulse`, then press **Run now**.
 
 Runs call the bundled CLI from a shell, so the run thread needs permission to run commands: set

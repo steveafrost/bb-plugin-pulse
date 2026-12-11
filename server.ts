@@ -27,6 +27,10 @@ import { threadGone } from "./lib/thread-gone";
 import { actionPrompt, readySummary, type ActionContext } from "./lib/action";
 import { createTasks, taskContract } from "./lib/tasks";
 import { createTaskSettings, taskSettingsContract } from "./lib/task-settings";
+import {
+  DEFAULT_CRON, DEFAULT_SECTION, PULSE_SETTINGS_KEY, PULSE_SETTINGS_MIGRATED_KEY, PULSE_SETTING_KEYS,
+  normalizePulseSettings, pulseSettingsContract, type PulseSettings, type PulseSettingsState,
+} from "./lib/pulse-settings";
 
 export { actionPrompt, readySummary, type ActionContext };
 import type { ActionStatus, Automation, ItemAction, MissedRun, PulseItem, PulseRun, PulseSnapshot, RunDispatch, RunFailure } from "./types";
@@ -49,8 +53,6 @@ const store = storeModule as unknown as {
 const CHANGED = "pulse-changed";
 const RUN_NAMES: RunName[] = ["hourly", "daily", "weekly"];
 const RUN_LABEL: Record<RunName, string> = { hourly: "Hourly", daily: "Daily", weekly: "Weekly" };
-/** Hourly on weekday working hours; Daily after the 16:00 Hourly slot, which it covers. */
-const DEFAULT_CRON: Record<RunName, string> = { hourly: "0 8-18/2 * * 1-5", daily: "30 16 * * 1-5", weekly: "0 15 * * 5" };
 const STATUS_FOR: Record<ItemAction, string> = { done: "done", dismiss: "dismissed", snooze: "snoozed", reopen: "open" };
 const MINUTE = 60_000;
 const RECONCILE_MS = 2 * MINUTE;
@@ -114,6 +116,7 @@ export const rpcContract = defineRpcContract({
   },
   ...taskContract,
   ...taskSettingsContract,
+  ...pulseSettingsContract,
   pulse_model_get: { input: z.null(), output: captureModelSchema },
   pulse_model_set: { input: captureModelSchema, output: captureModelSchema },
   pulse_seen: { input: z.null(), output: z.any() },
@@ -128,38 +131,36 @@ export default async function plugin(bb: BbPluginApi) {
   const migrationKey = `${CAPTURE_MODEL_KEY}:legacy-settings-migrated`;
   const migrationPending = (await kv.get<boolean>(migrationKey)) !== true;
   const readLegacy = migrationPending && (await kv.get(CAPTURE_MODEL_KEY)) === undefined;
+  // The thirteen settings that moved to the `pulseSettings` kv row. They are declared as native
+  // fields only on the one load that copies their saved values; after that the native page shows
+  // just the project and the first name, and the settings sections own the rest.
+  const settingsMigrationPending = (await kv.get<boolean>(PULSE_SETTINGS_MIGRATED_KEY)) !== true;
+  const readLegacySettings = settingsMigrationPending && (await kv.get(PULSE_SETTINGS_KEY)) === undefined;
+  const MOVED = "Moved to the Pulse settings sections below. This field goes away the next time Pulse loads.";
   const settings = bb.settings.define({
-    project: { type: "project", label: "Project for run and agent threads", description: "Pulse creates its Hourly, Daily and Weekly threads and its agent threads here. Required." },
-    userName: { type: "string", label: "Your first name", description: "Used in the prompts (\"what needs Sam\"). Empty = \"the user\".", default: "" },
-    sources: {
-      type: "string", experimental_multiline: true, default: DEFAULT_SOURCES,
-      label: "How agents reach Slack, Gmail and Calendar",
-      description: "Pasted into every run and agent prompt. Name the MCP servers, CLIs or plugins to use.",
-    },
-    instructions: {
-      type: "string", experimental_multiline: true, default: "",
-      label: "House rules for capture runs",
-      description: "Appended to every run prompt, e.g. what to ignore or which writing-style skill to load for quick action text.",
-    },
-    skillRules: {
-      type: "string", experimental_multiline: true, default: "",
-      label: "Skills for agent threads",
-      description: "One rule per line: skill-name | why | regex. `*` matches every actionable item. Only installed skills are used, at most 4.",
-    },
-    permissionMode: {
-      type: "select", label: "Permission mode for capture runs", options: ["default", "accept-edits", "auto", "full"],
-      experimental_optionLabels: { default: "Thread default" }, default: "default",
-      description: "Runs call the Pulse CLI from a shell, so they need permission to run commands.",
-    },
-    hourlyCron: { type: "string", label: "Hourly schedule (cron, server time; empty = off)", description: "The default runs every 2 hours from 8 AM to 6 PM on weekdays. An Hourly slot within 45 minutes of a Daily or Weekly run is skipped; that run covers it.", default: DEFAULT_CRON.hourly },
-    dailyCron: { type: "string", label: "Daily schedule (cron, server time; empty = off)", description: "The default runs at 4:30 PM on weekdays.", default: DEFAULT_CRON.daily },
-    weeklyCron: { type: "string", label: "Weekly schedule (cron, server time; empty = off)", default: DEFAULT_CRON.weekly },
-    section: { type: "string", label: "Sidebar section for Pulse threads (created if missing; empty = none)", default: "Pulse" },
-    timeZone: { type: "string", label: "Time zone (IANA; empty = server time zone)", default: "" },
-    storeDir: { type: "string", label: "Store directory (empty = $PULSE_HOME or ~/.config/pulse)", default: "" },
-    hourlyThread: { type: "string", label: "Existing thread for Hourly runs (optional thread id)", default: "" },
-    dailyThread: { type: "string", label: "Existing thread for Daily runs (optional thread id)", default: "" },
-    weeklyThread: { type: "string", label: "Existing thread for Weekly runs (optional thread id)", default: "" },
+    project: { type: "project", label: "Project", description: "Where Pulse creates capture run and agent threads. Required." },
+    userName: { type: "string", label: "First name", description: "Used in prompts (for example, \"what needs Sam\"). Leave blank for \"the user\".", default: "" },
+    // Same keys, types and defaults as before the move, so `settings.get()` returns what was saved.
+    ...(readLegacySettings
+      ? {
+          sources: { type: "string" as const, experimental_multiline: true, default: DEFAULT_SOURCES, label: "Source access", description: MOVED },
+          instructions: { type: "string" as const, experimental_multiline: true, default: "", label: "House rules", description: MOVED },
+          skillRules: { type: "string" as const, experimental_multiline: true, default: "", label: "Agent thread skills", description: MOVED },
+          permissionMode: {
+            type: "select" as const, label: "Permission mode", options: ["default", "accept-edits", "auto", "full"],
+            experimental_optionLabels: { default: "Thread default" }, default: "default", description: MOVED,
+          },
+          hourlyCron: { type: "string" as const, label: "Hourly run", description: MOVED, default: DEFAULT_CRON.hourly },
+          dailyCron: { type: "string" as const, label: "Daily run", description: MOVED, default: DEFAULT_CRON.daily },
+          weeklyCron: { type: "string" as const, label: "Weekly run", description: MOVED, default: DEFAULT_CRON.weekly },
+          section: { type: "string" as const, label: "Sidebar section", description: MOVED, default: DEFAULT_SECTION },
+          timeZone: { type: "string" as const, label: "Time zone", description: MOVED, default: "" },
+          storeDir: { type: "string" as const, label: "Store directory", description: MOVED, default: "" },
+          hourlyThread: { type: "string" as const, label: "Pinned Hourly thread", description: MOVED, default: "" },
+          dailyThread: { type: "string" as const, label: "Pinned Daily thread", description: MOVED, default: "" },
+          weeklyThread: { type: "string" as const, label: "Pinned Weekly thread", description: MOVED, default: "" },
+        }
+      : {}),
     // The SDK reads only declared keys. Do not register these again after migration.
     ...(readLegacy
       ? {
@@ -180,21 +181,22 @@ export default async function plugin(bb: BbPluginApi) {
       : {}),
   });
   type Values = Awaited<ReturnType<typeof settings.get>>;
-  const readConfig = (v: Values) => {
-    const timeZone = (v.timeZone ?? "").trim() || systemTimeZone();
+  const validTimeZone = (timeZone: string) => { try { new Intl.DateTimeFormat("en-US", { timeZone }); return true; } catch { return false; } };
+  const readConfig = (v: Values, s: PulseSettings) => {
+    const timeZone = s.timeZone.trim() || systemTimeZone();
     return {
       projectId: (v.project ?? "").trim(),
       user: v.userName.trim() || "the user",
-      sources: v.sources.trim() || DEFAULT_SOURCES,
-      instructions: v.instructions,
-      skillRules: parseSkillRules(v.skillRules, (m) => bb.log.warn(m)) as SkillRule[],
-      permissionMode: (v.permissionMode === "default" ? "" : v.permissionMode) as "" | "accept-edits" | "auto" | "full",
-      cron: { hourly: v.hourlyCron.trim(), daily: v.dailyCron.trim(), weekly: v.weeklyCron.trim() } as Record<RunName, string>,
-      section: v.section.trim(),
-      timeZone: (() => { try { new Intl.DateTimeFormat("en-US", { timeZone }); return timeZone; } catch { bb.log.warn(`bad time zone "${timeZone}"`); return systemTimeZone(); } })(),
+      sources: s.sources.trim() || DEFAULT_SOURCES,
+      instructions: s.instructions,
+      skillRules: parseSkillRules(s.skillRules, (m) => bb.log.warn(m)) as SkillRule[],
+      permissionMode: (s.permissionMode === "default" ? "" : s.permissionMode) as "" | "accept-edits" | "auto" | "full",
+      cron: { hourly: s.hourlyCron.trim(), daily: s.dailyCron.trim(), weekly: s.weeklyCron.trim() } as Record<RunName, string>,
+      section: s.section.trim(),
+      timeZone: (() => { if (validTimeZone(timeZone)) return timeZone; bb.log.warn(`bad time zone "${timeZone}"`); return systemTimeZone(); })(),
       // Absolute, so the panel and the run's shell (which runs in the project cwd) share one store.
-      home: path.resolve(os.homedir(), v.storeDir.trim().replace(/^~(?=\/|$)/, os.homedir()) || store.pulseHome()),
-      ...pinsOf({ hourly: v.hourlyThread.trim(), daily: v.dailyThread.trim(), weekly: v.weeklyThread.trim() }),
+      home: path.resolve(os.homedir(), s.storeDir.trim().replace(/^~(?=\/|$)/, os.homedir()) || store.pulseHome()),
+      ...pinsOf({ hourly: s.hourlyThread.trim(), daily: s.dailyThread.trim(), weekly: s.weeklyThread.trim() }),
     };
   };
   /**
@@ -232,13 +234,35 @@ export default async function plugin(bb: BbPluginApi) {
     await kv.set(migrationKey, true);
   }
   let captureModel = normalizeCaptureModel(await bb.storage.kv.get(CAPTURE_MODEL_KEY));
-  let config = readConfig(initialSettings);
+  /** The native values of the moved keys, as last seen. Only read on the migration load. */
+  const legacyOf = (v: Values): Partial<Record<keyof PulseSettings, unknown>> => {
+    const raw = v as Record<string, unknown>;
+    return Object.fromEntries(PULSE_SETTING_KEYS.filter((key) => key in raw).map((key) => [key, raw[key]]));
+  };
+  let pulseSettings: PulseSettings;
+  let lastLegacy = legacyOf(initialSettings);
+  if (readLegacySettings) {
+    pulseSettings = normalizePulseSettings(lastLegacy);
+    await kv.set(PULSE_SETTINGS_KEY, pulseSettings);
+  } else {
+    pulseSettings = normalizePulseSettings(await kv.get(PULSE_SETTINGS_KEY));
+  }
+  // After the row: a load that dies between the two writes finds the row and skips the copy.
+  if (settingsMigrationPending) await kv.set(PULSE_SETTINGS_MIGRATED_KEY, true);
+  let nativeValues = initialSettings;
+  let config = readConfig(nativeValues, pulseSettings);
   const home = config.home;
   const loadedCron = { ...config.cron };
   const loadedWithoutProject = !config.projectId;
-  settings.onChange((next) => {
-    const prev = config;
-    config = readConfig(next);
+  /** Writes of the settings row run one at a time, so a slow write never lands on a newer one. */
+  let settingsTail: Promise<unknown> = Promise.resolve();
+  const serializeSettings = <T>(operation: () => Promise<T>): Promise<T> => {
+    const result = settingsTail.then(operation, operation);
+    settingsTail = result.then(() => undefined, () => undefined);
+    return result;
+  };
+  /** What follows any change to the live config, from the native page or the settings sections. */
+  const configChanged = (prev: typeof config) => {
     // A pin that was marked dead gets a fresh try as soon as its setting changes, even if it
     // later changes back to the same id (the user may have repaired that thread).
     const cleared = RUN_NAMES.filter((r) => config.threads[r] !== prev.threads[r]).map((r) => bb.storage.kv.delete(deadPinnedKey(r)));
@@ -253,7 +277,53 @@ export default async function plugin(bb: BbPluginApi) {
       bb.log.info("store directory or schedules changed; run `bb plugin reload` to apply");
     }
     publish();
+  };
+  settings.onChange((next) => {
+    nativeValues = next;
+    if (readLegacySettings) {
+      // On the migration load the moved keys are still native fields. Follow an edit made there,
+      // but only the keys that changed: an unrelated change (the project, say) carries the old
+      // native values and must not undo an edit made in the settings sections since.
+      const incoming = legacyOf(next);
+      const changed = PULSE_SETTING_KEYS.filter((key) => key in incoming && incoming[key] !== lastLegacy[key]);
+      lastLegacy = incoming;
+      if (changed.length) {
+        pulseSettings = normalizePulseSettings({ ...pulseSettings, ...Object.fromEntries(changed.map((key) => [key, incoming[key]])) });
+        // Reads the row at write time, so it also carries anything saved while this waited.
+        void serializeSettings(() => kv.set(PULSE_SETTINGS_KEY, pulseSettings)).catch((error) => bb.log.warn(`could not save Pulse settings: ${message(error)}`));
+      }
+    }
+    const prev = config;
+    config = readConfig(next, pulseSettings);
+    configChanged(prev);
   });
+  /** The settings sections' view: the saved row, plus what the server knows about it. */
+  const settingsState = (): PulseSettingsState => {
+    const cronErrors: Partial<Record<RunName, string>> = {};
+    for (const run of RUN_NAMES) {
+      const problem = config.cron[run] ? cronError(config.cron[run]) : null;
+      if (problem) cronErrors[run] = problem;
+    }
+    const skillRuleWarnings: string[] = [];
+    parseSkillRules(pulseSettings.skillRules, (m) => skillRuleWarnings.push(m));
+    const zone = pulseSettings.timeZone.trim();
+    return {
+      ...pulseSettings,
+      projectId: config.projectId,
+      defaults: { sources: DEFAULT_SOURCES, hourlyCron: DEFAULT_CRON.hourly, dailyCron: DEFAULT_CRON.daily, weeklyCron: DEFAULT_CRON.weekly, section: DEFAULT_SECTION },
+      systemTimeZone: systemTimeZone(),
+      loadedHome: home,
+      // The same two conditions the server logs and the panel shows: bb cannot reschedule or move
+      // the store without a reload.
+      reloadNeeded: { schedules: RUN_NAMES.some((r) => config.cron[r] !== loadedCron[r]), storeDir: config.home !== home },
+      validation: {
+        cronErrors,
+        ...(zone && !validTimeZone(zone) ? { timeZoneError: `"${zone}" is not an IANA time zone; Pulse uses ${systemTimeZone()}` } : {}),
+        sharedPins: { ...config.sharedWith },
+        skillRuleWarnings,
+      },
+    };
+  };
   fs.mkdirSync(home, { recursive: true });
   if (!config.projectId) bb.status.needsConfiguration("Choose a project in Pulse settings, then reload the plugin.");
 
@@ -1087,6 +1157,19 @@ export default async function plugin(bb: BbPluginApi) {
     pulse_task_link: async (input) => { await tasks.link(input); return fullSnapshot(); },
     pulse_task_unlink: async (input) => { await tasks.unlink(input); return fullSnapshot(); },
     pulse_task_create: async (input) => { await tasks.create(input); return fullSnapshot(); },
+    pulse_settings_get: async () => settingsState(),
+    pulse_settings_set: (patch) =>
+      serializeSettings(async () => {
+        const next = normalizePulseSettings({ ...pulseSettings, ...patch });
+        // The live config changes after the write resolves: a failed write leaves the old one.
+        await kv.set(PULSE_SETTINGS_KEY, next);
+        pulseSettings = next;
+        const prev = config;
+        config = readConfig(nativeValues, pulseSettings);
+        configChanged(prev);
+        await pinClears;
+        return settingsState();
+      }),
     pulse_model_get: async () => {
       captureModel = normalizeCaptureModel(await bb.storage.kv.get(CAPTURE_MODEL_KEY));
       return captureModel;
