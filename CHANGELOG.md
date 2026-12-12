@@ -2,7 +2,7 @@
 
 Notable changes to Pulse, newest first. Source releases are tagged `vX.Y.Z`.
 
-## Unreleased
+## 0.1.32
 
 ### Changed
 
