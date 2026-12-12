@@ -2,6 +2,14 @@
 
 Notable changes to Pulse, newest first. Source releases are tagged `vX.Y.Z`.
 
+## 0.1.32
+
+### Changed
+
+- Settings are grouped. The native Configuration card keeps **Project** and **First name**; the other thirteen settings moved to four sections: **Capture runs** (model, permission mode, a switch per run that reveals its cron field, time zone), **Sources and prompts** (source access, house rules behind Edit), **Task integration**, and **Advanced** (sidebar section, agent thread skills, store directory, pinned run threads; folded, with a count of customized settings).
+- Saved values move on their own. The first load after the upgrade copies the thirteen native values into the `pulseSettings` plugin kv row; later loads declare only the two native fields. On that first load the old fields still show in Configuration, marked as moved, and go away on the next load.
+- New RPCs `pulse_settings_get` and `pulse_settings_set` read and patch those settings, with inline validation (cron, time zone, skill rules, shared pinned threads) and a notice when a change needs `bb plugin reload`. `pulse_model_get` and `pulse_model_set` are unchanged.
+
 ## 0.1.31
 
 ### Fixed

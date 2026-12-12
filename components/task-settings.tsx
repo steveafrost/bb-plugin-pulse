@@ -18,6 +18,8 @@
 import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { useRealtime, useRpc } from "@get-bb/plugin-sdk/app";
 import type { TaskConfig, TaskSettingsState, taskSettingsContract } from "../lib/task-settings";
+// The card, rows, switch and buttons are the shared settings look (pulse-settings.css).
+import "../pulse-settings.css";
 import "../task-settings.css";
 
 /** Refresh registry metadata while this section remains open. */
@@ -32,10 +34,11 @@ function SwitchRow({ label, description, checked, disabled, onChange }: RowProps
   const id = useId();
   const descriptionId = `${id}-description`;
   return (
-    <div className="task-settings__row">
-      <div className="task-settings__text">
-        <label className="task-settings__label" htmlFor={id}>{label}</label>
-        <p className="task-settings__description" id={descriptionId}>{description}</p>
+    <div className="pulse-settings__row task-settings__row">
+      <div className="pulse-settings__head">
+      <div className="pulse-settings__text task-settings__text">
+        <label className="pulse-settings__label task-settings__label" htmlFor={id}>{label}</label>
+        <p className="pulse-settings__description task-settings__description" id={descriptionId}>{description}</p>
       </div>
       <button
         id={id}
@@ -43,12 +46,13 @@ function SwitchRow({ label, description, checked, disabled, onChange }: RowProps
         role="switch"
         aria-checked={checked}
         aria-describedby={descriptionId}
-        className={`task-settings__switch${checked ? " task-settings__switch--on" : ""}`}
+        className={`pulse-settings__switch task-settings__switch${checked ? " pulse-settings__switch--on task-settings__switch--on" : ""}`}
         disabled={disabled}
         onClick={onChange}
       >
-        <span className="task-settings__thumb" aria-hidden="true" />
+        <span className="pulse-settings__thumb task-settings__thumb" aria-hidden="true" />
       </button>
+      </div>
     </div>
   );
 }
@@ -133,21 +137,23 @@ export function TaskIntegrationSettings() {
   }, [rpc]);
 
   return (
-    <div className="task-settings" aria-busy={saving}>
+    <div className="pulse-settings task-settings" aria-busy={saving}>
       {state === null ? (
-        <p className="task-settings__status" role="status">
+        <p className="pulse-settings__status task-settings__status" role="status">
           {loadError ? `Task settings could not be loaded: ${loadError}` : "Loading Task settings…"}
         </p>
       ) : null}
 
       {state && !state.tasksPluginEnabled ? (
-        <p className="task-settings__guide">
+        <p className="pulse-settings__guide task-settings__guide">
           Install and enable Tasks to use Task integration. The controls appear when Tasks is installed and enabled.
         </p>
       ) : null}
 
       {state && !state.tasksPluginEnabled && state.enabled ? (
-        <button type="button" className="task-settings__btn" style={{ alignSelf: "flex-start" }} disabled={saving} onClick={() => { void save({ enabled: false }); }}>Disable Task integration</button>
+        <div className="pulse-settings__row task-settings__row">
+          <button type="button" className="pulse-settings__btn task-settings__btn" style={{ alignSelf: "flex-start" }} disabled={saving} onClick={() => { void save({ enabled: false }); }}>Disable Task integration</button>
+        </div>
       ) : null}
 
       {state && state.tasksPluginEnabled ? (
@@ -180,9 +186,9 @@ export function TaskIntegrationSettings() {
         </>
       ) : null}
 
-      {saveError ? <p className="task-settings__error" role="alert">Settings were not saved: {saveError}</p> : null}
+      {saveError ? <p className="pulse-settings__message pulse-settings__message--error task-settings__error" role="alert">Settings were not saved: {saveError}</p> : null}
       {loadError && state ? (
-        <p className="task-settings__error" role="status">Showing the last known settings: {loadError}</p>
+        <p className="pulse-settings__message pulse-settings__message--error task-settings__error" role="status">Showing the last known settings: {loadError}</p>
       ) : null}
     </div>
   );

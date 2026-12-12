@@ -36,12 +36,14 @@ function mount(
   options: { initial?: ModelSelection; set?: (next: ModelSelection) => ModelSelection | Promise<ModelSelection> } = {},
 ) {
   let stored: ModelSelection = options.initial ?? { providerId: "", model: "", reasoningLevel: "" };
-  const section = app.settingsSections.find((s) => s.id === "capture-model")!;
+  const section = app.settingsSections.find((s) => s.id === "capture-runs")!;
   const slot = renderSlot(
     section,
     {},
     {
       rpc: {
+        // The model row shares its card with the run settings; they are not under test here.
+        pulse_settings_get: () => { throw new Error("not under test"); },
         pulse_model_get: () => stored,
         pulse_model_set: (input: unknown) => {
           const next = input as ModelSelection;
@@ -55,9 +57,13 @@ function mount(
   return { slot, stored: () => stored };
 }
 
-test("registers capture-model settings section", () => {
-  assert.ok(app.settingsSections.some((s) => s.id === "capture-model" && s.title === "Capture run model"));
-  assert.ok(app.settingsSections.some((s) => s.id === "task-integration"));
+test("registers the four settings sections, with the model picker in Capture runs", () => {
+  assert.deepEqual(app.settingsSections.map((s) => [s.id, s.title]), [
+    ["capture-runs", "Capture runs"],
+    ["sources-and-prompts", "Sources and prompts"],
+    ["task-integration", "Task integration"],
+    ["advanced", "Advanced"],
+  ]);
 });
 
 test("shows thread default initially and disables clear button", async () => {
@@ -109,7 +115,7 @@ test("reports save errors and preserves previous selection", async () => {
     await flush();
     fireEvent.click(slot.getByRole("button", { name: "Use thread default" }));
     await flush();
-    assert.match(slot.getByRole("alert").textContent ?? "", /kv unavailable/);
+    assert.ok(slot.getAllByRole("alert").some((alert) => /kv unavailable/.test(alert.textContent ?? "")));
     assert.ok(slot.getByText("Using anthropic / claude-sonnet-4-6 / high for capture runs."));
   } finally {
     slot.lifecycle.unmount();

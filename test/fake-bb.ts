@@ -5,6 +5,10 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
+// A settings row with no store directory falls back to $PULSE_HOME, then ~/.config/pulse. Point
+// that fallback at a scratch directory, so no server test can ever write to the real store.
+process.env.PULSE_HOME = fs.mkdtempSync(path.join(os.tmpdir(), "pulse-fallback-"));
+
 export type Fn = (...args: any[]) => any;
 type Thread = { id: string; status: string; createdAt: number; archivedAt: number | null; deletedAt: number | null; visibility: string; queuedMessageCount?: number; providerId?: string };
 /** A row in a thread's queue, shaped like the host's (ThreadQueuedMessage). */
@@ -48,6 +52,10 @@ export function fakeBb({ threads: seed = {}, overrides = {}, settings: initial =
   for (const [id, t] of Object.entries(seed)) Object.assign(thread(id), t);
   let spawned = 0;
   let values: Record<string, unknown> = {};
+  let declared: string[] = [];
+  /** Every descriptor map passed to `bb.settings.define`, in call order. */
+  const descriptors: Record<string, { default?: unknown; label?: string; type?: string }>[] = [];
+  const onlyDeclared = (all: Record<string, unknown>) => Object.fromEntries(Object.entries(all).filter(([k]) => declared.includes(k)));
   const record = (name: string, impl: Fn) => async (...args: unknown[]) => {
     (calls[name] ??= []).push(args);
     return impl(...args);
@@ -93,7 +101,11 @@ export function fakeBb({ threads: seed = {}, overrides = {}, settings: initial =
     settings: {
       define(desc: Record<string, { default?: unknown }>) {
         const defaults = Object.fromEntries(Object.entries(desc).map(([k, d]) => [k, d.default ?? ""]));
-        values = { ...defaults, project: "proj_1", storeDir: home, ...initial };
+        // Like the SDK, the fake reads only the keys this load declared: a setting that moved out of
+        // `bb.settings.define` is invisible here, whatever the native page still stores for it.
+        declared = Object.keys(desc);
+        descriptors.push(desc);
+        values = onlyDeclared({ ...defaults, project: "proj_1", storeDir: home, ...initial });
         return { get: async () => ({ ...values }), onChange: (f: Fn) => onChange.push(f) };
       },
     },
@@ -115,11 +127,11 @@ export function fakeBb({ threads: seed = {}, overrides = {}, settings: initial =
     onDispose: (f: Fn) => void disposers.push(f),
   };
   const loaded = {
-    bb, home, kv, rpc, calls, schedules, services, warns, infos, events, thread, queues,
+    bb, home, kv, rpc, calls, descriptors, schedules, services, warns, infos, events, thread, queues,
     count: (name: string) => calls[name]?.length ?? 0,
     sends: () => (calls["threads.send"] ?? []).map(([a]) => (a as { threadId: string }).threadId),
     emit: async (name: string, payload: unknown) => { for (const f of events[name] ?? []) await f(payload); },
-    changeSettings: (next: Record<string, unknown>) => { values = { ...values, ...next }; onChange.forEach((f) => f({ ...values })); },
+    changeSettings: (next: Record<string, unknown>) => { values = onlyDeclared({ ...values, ...next }); onChange.forEach((f) => f({ ...values })); },
     tick: async (run: string) => schedules[`run-${run}`]!.fn(),
     automation: async (run: string) => (await rpc.pulse_snapshot!(null)).automations.find((a: { run: string }) => a.run === run),
     /** Run the reconcile service's first pass (catch-up + housekeeping), then stop it. */

@@ -5,8 +5,6 @@ import { toast } from "sonner";
 import {
   definePluginApp,
   experimental_Icon as Icon,
-  experimental_ProviderModelPicker as ProviderModelPicker,
-  type ExperimentalProviderModelPickerValue,
   UrlLink,
   useBbNavigate,
   useRealtime,
@@ -20,6 +18,7 @@ import { horizonOf, horizonReason, type Horizon } from "./lib/horizon";
 import { boardSummary, effectiveItem, fixedLater, isActive, isNew, isNewer, logRows, nextRun, runProblem, snoozeOptions, withOverlay, type RunProblem } from "./lib/panel";
 import "./app.css";
 import { TaskIntegrationSettings } from "./components/task-settings";
+import { AdvancedSettings, CaptureRunsSettings, SourcesAndPromptsSettings } from "./components/pulse-settings";
 
 const SOURCE_LABEL: Record<Source, string> = { slack: "Slack", gmail: "Email", calendar: "Calendar", github: "GitHub", docs: "Docs", other: "Other" };
 const KIND_LABEL: Record<string, string> = {
@@ -1590,136 +1589,12 @@ const MoreIcon = ({ className }: { className?: string }) => (
 );
 const AlertIcon = svgIcon(["m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3", "M12 9v4", "M12 17h.01"]);
 
-type CaptureModel = { providerId: string; model: string; reasoningLevel: string };
-const EMPTY_CAPTURE_MODEL: CaptureModel = { providerId: "", model: "", reasoningLevel: "" };
-
-function CaptureModelSettings() {
-  const rpc = useRpc<typeof rpcContract>();
-  const [value, setValue] = useState<CaptureModel | null>(null);
-  const [loadError, setLoadError] = useState("");
-  const [saveError, setSaveError] = useState("");
-  const [saving, setSaving] = useState(false);
-  const mounted = useRef(true);
-  const loadSeq = useRef(0);
-  const writes = useRef(0);
-
-  useEffect(() => {
-    mounted.current = true;
-    return () => {
-      mounted.current = false;
-    };
-  }, []);
-
-  const load = useCallback(async () => {
-    const seq = ++loadSeq.current;
-    try {
-      const next = await rpc.call("pulse_model_get", null);
-      if (!mounted.current || seq !== loadSeq.current || writes.current > 0) return;
-      setValue(next);
-      setLoadError("");
-    } catch (cause) {
-      if (!mounted.current || seq !== loadSeq.current) return;
-      setLoadError(errorText(cause));
-    }
-  }, [rpc]);
-
-  useEffect(() => {
-    void load();
-  }, [load]);
-  useRealtime("pulse-changed", () => {
-    void load();
-  });
-
-  const save = useCallback(
-    async (next: CaptureModel) => {
-      if (writes.current > 0) return;
-      writes.current += 1;
-      loadSeq.current += 1;
-      setSaving(true);
-      setSaveError("");
-      try {
-        const saved = await rpc.call("pulse_model_set", next);
-        if (mounted.current) setValue(saved);
-      } catch (cause) {
-        if (mounted.current) setSaveError(errorText(cause));
-      } finally {
-        writes.current -= 1;
-        if (mounted.current) setSaving(false);
-      }
-    },
-    [rpc],
-  );
-
-  if (value === null) {
-    return (
-      <div className="task-settings">
-        <p className="task-settings__status" role="status">
-          {loadError ? `Model settings could not be loaded: ${loadError}` : "Loading model settings…"}
-        </p>
-      </div>
-    );
-  }
-
-  const isCustom = !!(value.providerId || value.model || value.reasoningLevel);
-  const pickerValue: ExperimentalProviderModelPickerValue = {
-    providerId: value.providerId,
-    model: value.model,
-    reasoningLevel: value.reasoningLevel as ExperimentalProviderModelPickerValue["reasoningLevel"],
-  };
-
-  return (
-    <div className="task-settings" aria-busy={saving}>
-      <div className="task-settings__row">
-        <div className="task-settings__text">
-          <span className="task-settings__label">Model and reasoning level</span>
-          <p className="task-settings__description">
-            {isCustom
-              ? `Using ${[value.providerId, value.model, value.reasoningLevel].filter(Boolean).join(" / ")} for capture runs.`
-              : "Using thread default for capture runs."}
-          </p>
-        </div>
-        <div className="task-settings__actions">
-          <ProviderModelPicker
-            value={pickerValue}
-            disabled={saving}
-            align="end"
-            onChange={(next) => {
-              void save({
-                providerId: next.providerId,
-                model: next.model,
-                reasoningLevel: next.reasoningLevel ?? "",
-              });
-            }}
-          />
-          <button
-            type="button"
-            className="task-settings__btn"
-            disabled={saving || !isCustom}
-            onClick={() => {
-              void save(EMPTY_CAPTURE_MODEL);
-            }}
-          >
-            Use thread default
-          </button>
-        </div>
-      </div>
-      {saveError ? (
-        <p className="task-settings__error" role="alert">
-          Settings were not saved: {saveError}
-        </p>
-      ) : null}
-      {loadError ? (
-        <p className="task-settings__error" role="status">
-          Showing the last known settings: {loadError}
-        </p>
-      ) : null}
-    </div>
-  );
-}
-
 export default definePluginApp((app) => {
-  app.slots.settingsSection({ id: "capture-model", title: "Capture run model", component: CaptureModelSettings });
+  // Settings: bb's native card holds the project and first name; these four sections hold the rest.
+  app.slots.settingsSection({ id: "capture-runs", title: "Capture runs", description: "Model, permissions, and schedules for automated runs.", component: CaptureRunsSettings });
+  app.slots.settingsSection({ id: "sources-and-prompts", title: "Sources and prompts", description: "How agents reach Slack, Gmail, and Calendar, plus custom run instructions.", component: SourcesAndPromptsSettings });
   app.slots.settingsSection({ id: "task-integration", title: "Task integration", component: TaskIntegrationSettings });
+  app.slots.settingsSection({ id: "advanced", title: "Advanced", description: "Sidebar placement, agent skill rules, storage path, and pinned run threads.", component: AdvancedSettings });
   app.experimental_icons.register({ name: "pulse-sparkles", component: SparklesIcon });
   app.experimental_icons.register({ name: "pulse-alert", component: AlertIcon });
   app.experimental_icons.register({ name: "pulse-bot", component: BotIcon });
