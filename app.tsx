@@ -18,7 +18,7 @@ import { horizonOf, horizonReason, type Horizon } from "./lib/horizon";
 import { boardSummary, effectiveItem, fixedLater, isActive, isNew, isNewer, logRows, nextRun, runProblem, snoozeOptions, withOverlay, type RunProblem } from "./lib/panel";
 import "./app.css";
 import { TaskIntegrationSettings } from "./components/task-settings";
-import { AdvancedSettings, CaptureRunsSettings, SourcesAndPromptsSettings } from "./components/pulse-settings";
+import { AdvancedSettings, CaptureRunsSettings, GeneralSettings, SourcesAndPromptsSettings } from "./components/pulse-settings";
 
 const SOURCE_LABEL: Record<Source, string> = { slack: "Slack", gmail: "Email", calendar: "Calendar", github: "GitHub", docs: "Docs", other: "Other" };
 const KIND_LABEL: Record<string, string> = {
@@ -1590,7 +1590,8 @@ const MoreIcon = ({ className }: { className?: string }) => (
 const AlertIcon = svgIcon(["m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3", "M12 9v4", "M12 17h.01"]);
 
 export default definePluginApp((app) => {
-  // Settings: bb's native card holds the project and first name; these four sections hold the rest.
+  // Settings: five sections, General first. Pulse declares no native field, so bb draws no card of its own.
+  app.slots.settingsSection({ id: "general", title: "General", description: "Project and name used by capture runs and agent threads.", component: GeneralSettings });
   app.slots.settingsSection({ id: "capture-runs", title: "Capture runs", description: "Model, permissions, and schedules for automated runs.", component: CaptureRunsSettings });
   app.slots.settingsSection({ id: "sources-and-prompts", title: "Sources and prompts", description: "How agents reach Slack, Gmail, and Calendar, plus custom run instructions.", component: SourcesAndPromptsSettings });
   app.slots.settingsSection({ id: "task-integration", title: "Task integration", component: TaskIntegrationSettings });

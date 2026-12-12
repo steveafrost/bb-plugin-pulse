@@ -6,7 +6,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import plugin from "../server.ts";
+import { plugin } from "./fake-bb.ts";
 import { runPrompt, TIPS_FILE } from "../lib/prompts.ts";
 import { nextCronRun, prevCronRun } from "../lib/cron.ts";
 import { fakeBb } from "./fake-bb.ts";

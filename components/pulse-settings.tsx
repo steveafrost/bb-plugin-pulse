@@ -4,10 +4,10 @@
 // Those two pragmas pin the automatic JSX runtime for this file, as in
 // task-settings.tsx: components/ is not in the plugin tsconfig's `include`.
 //
-// Three of Pulse's four settings sections: Capture runs, Sources and prompts, and
-// Advanced. (Task integration is components/task-settings.tsx.)
+// Four of Pulse's five settings sections: General, Capture runs, Sources and prompts,
+// and Advanced. (Task integration is components/task-settings.tsx.)
 //
-// The thirteen settings shown here live in one plugin kv row (lib/pulse-settings.ts).
+// The settings shown here live in one plugin kv row (lib/pulse-settings.ts).
 // Every section reads the whole row through `pulse_settings_get` and writes a patch
 // through `pulse_settings_set`; the server validates, applies and publishes
 // `pulse-changed`, which refreshes the other sections.
@@ -19,7 +19,7 @@
 // with the reason beside it instead of being dropped.
 //
 // Type-only imports from lib/pulse-settings and server: the app bundle carries no
-// server code. lib/cron is pure and is bundled for live schedule validation.
+// server code.
 import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from "react";
 import {
   experimental_ProviderModelPicker as ProviderModelPicker,
@@ -30,7 +30,6 @@ import {
 import type { PulseSettings, PulseSettingsPatch, PulseSettingsState, pulseSettingsContract } from "../lib/pulse-settings";
 import type { RunName } from "../lib/prompts";
 import type { rpcContract } from "../server";
-import { cronError } from "../lib/cron";
 import "../pulse-settings.css";
 
 const errorText = (cause: unknown) => (cause instanceof Error ? cause.message : String(cause));
@@ -296,6 +295,67 @@ function AreaField({ id, draft, rows, placeholder, mono, describedBy, disabled, 
 }
 
 // ---------------------------------------------------------------------------
+// General
+// ---------------------------------------------------------------------------
+
+function GeneralBody({ state, save, saving }: { state: PulseSettingsState; save: Save; saving: boolean }) {
+  const id = useId();
+  const name = useDraft(state.userName);
+  const known = state.projects.some((project) => project.id === state.project);
+  return (
+    <>
+      <Row
+        label="Project"
+        htmlFor={`${id}-project`}
+        descriptionId={`${id}-project-description`}
+        description="Where Pulse creates capture run and agent threads. Required."
+        control={
+          <select
+            id={`${id}-project`}
+            className="pulse-settings__input pulse-settings__input--select"
+            value={state.project}
+            disabled={saving}
+            aria-describedby={`${id}-project-description`}
+            onChange={(event) => { if (event.target.value !== state.project) void save({ project: event.target.value }); }}
+          >
+            {state.project ? null : <option value="">Choose a project…</option>}
+            {/* A saved project bb did not list (or could not list) stays selectable, so it is never lost. */}
+            {state.project && !known ? <option value={state.project}>{state.project}</option> : null}
+            {state.projects.map((project) => <option key={project.id} value={project.id}>{project.name}</option>)}
+          </select>
+        }
+      >
+        {state.project ? null : <Notice>Choose a project. Capture runs and agent threads cannot start without one.</Notice>}
+        {state.project && !known && state.projects.length ? (
+          <Notice>bb does not list the saved project <code>{state.project}</code>. Pulse keeps it until you choose another.</Notice>
+        ) : null}
+      </Row>
+      <Row
+        label="First name"
+        htmlFor={`${id}-name`}
+        descriptionId={`${id}-name-description`}
+        description={'Used in prompts (for example, "what needs Sam"). Leave blank for "the user".'}
+        control={
+          <LineField id={`${id}-name`} draft={name} saved={state.userName} placeholder="Sam" describedBy={`${id}-name-description`} onSave={(text) => save({ userName: text })} />
+        }
+      />
+    </>
+  );
+}
+
+export function GeneralSettings() {
+  const { state, loadError, saveError, saving, save } = usePulseSettings();
+  return (
+    <Card busy={saving}>
+      {state ? <GeneralBody state={state} save={save} saving={saving} /> : (
+        <Status>{loadError ? `General settings could not be loaded: ${loadError}` : "Loading general settings…"}</Status>
+      )}
+      <Problems saveError={saveError} loadError={loadError} loaded={state !== null} />
+    </Card>
+  );
+}
+
+// ---------------------------------------------------------------------------
 // Capture runs
 // ---------------------------------------------------------------------------
 
@@ -389,14 +449,14 @@ function ModelRow() {
   );
 }
 
-const RUNS: { run: RunName; key: "hourlyCron" | "dailyCron" | "weeklyCron"; label: string; defaultText: string; note?: string }[] = [
+/** The three runs. Each is a switch: its schedule is built in and runs on server time. */
+const RUNS: { run: RunName; key: "hourlyEnabled" | "dailyEnabled" | "weeklyEnabled"; label: string; schedule: string }[] = [
   {
-    run: "hourly", key: "hourlyCron", label: "Hourly run",
-    defaultText: "Every 2 hours from 8 AM to 6 PM on weekdays.",
-    note: "Skips a slot within 45 minutes of a Daily or Weekly run.",
+    run: "hourly", key: "hourlyEnabled", label: "Hourly run",
+    schedule: "Every 2 hours from 8 AM to 6 PM on weekdays (server time). Skips a slot within 45 minutes of a Daily or Weekly run.",
   },
-  { run: "daily", key: "dailyCron", label: "Daily run", defaultText: "At 4:30 PM on weekdays." },
-  { run: "weekly", key: "weeklyCron", label: "Weekly run", defaultText: "Fridays at 3 PM." },
+  { run: "daily", key: "dailyEnabled", label: "Daily run", schedule: "Weekdays at 4:30 PM (server time)." },
+  { run: "weekly", key: "weeklyEnabled", label: "Weekly run", schedule: "Fridays at 3:00 PM (server time)." },
 ];
 
 const PERMISSION_LABELS: Record<PulseSettings["permissionMode"], string> = {
@@ -406,7 +466,6 @@ const PERMISSION_LABELS: Record<PulseSettings["permissionMode"], string> = {
   full: "Full",
 };
 
-const cronProblem = (text: string) => (text ? cronError(text) : "enter a cron expression, or turn this run off");
 const timeZoneProblem = (text: string) => {
   if (!text) return null;
   try {
@@ -419,58 +478,17 @@ const timeZoneProblem = (text: string) => {
 
 function RunRow({ spec, state, save, saving }: { spec: (typeof RUNS)[number]; state: PulseSettingsState; save: Save; saving: boolean }) {
   const id = useId();
-  const saved = state[spec.key];
-  const fallback = state.defaults[spec.key];
-  const on = saved !== "";
-  const draft = useDraft(saved);
-  /** The schedule this run had before it was turned off, so turning it on brings it back. */
-  const remembered = useRef("");
-  useEffect(() => { if (saved) remembered.current = saved; }, [saved]);
-
-  const cadence = !on ? "Off"
-    : saved === fallback ? `${spec.defaultText} Runs on server time.`
-    : "Custom schedule. Runs on server time.";
-  const savedProblem = on && !draft.dirty ? state.validation.cronErrors[spec.run] : undefined;
-
+  const on = state[spec.key];
   return (
     <Row
       label={spec.label}
       htmlFor={id}
       descriptionId={`${id}-description`}
-      description={on && spec.note ? `${cadence} ${spec.note}` : cadence}
+      description={on ? spec.schedule : "Off"}
       control={
-        <Switch
-          id={id}
-          checked={on}
-          disabled={saving}
-          describedBy={`${id}-description`}
-          onChange={() => {
-            draft.reset();
-            void save({ [spec.key]: on ? "" : remembered.current || fallback });
-          }}
-        />
+        <Switch id={id} checked={on} disabled={saving} describedBy={`${id}-description`} onChange={() => { void save({ [spec.key]: !on }); }} />
       }
-    >
-      {on ? (
-        <div className="pulse-settings__field">
-          <label className="pulse-settings__sublabel" htmlFor={`${id}-cron`}>Cron expression</label>
-          <div className="pulse-settings__inline">
-            <LineField
-              id={`${id}-cron`}
-              draft={draft}
-              saved={saved}
-              mono
-              placeholder={fallback}
-              ariaLabel={`${spec.label} cron expression`}
-              validate={cronProblem}
-              onSave={(text) => save({ [spec.key]: text })}
-            />
-            {saved !== fallback && !draft.dirty ? <Button disabled={saving} onClick={() => { void save({ [spec.key]: fallback }); }}>Use default</Button> : null}
-          </div>
-          {savedProblem ? <p className="pulse-settings__field-error" role="alert">This schedule is not valid: {savedProblem}. bb will refuse it.</p> : null}
-        </div>
-      ) : null}
-    </Row>
+    />
   );
 }
 

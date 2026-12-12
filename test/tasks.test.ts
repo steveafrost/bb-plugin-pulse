@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import plugin from "../server.ts";
+import { plugin } from "./fake-bb.ts";
 import * as store from "../lib/store.mjs";
 import { fakeBb as baseFakeBb } from "./fake-bb.ts";
 import { TASK_SETTINGS_KEY } from "../lib/task-settings.ts";

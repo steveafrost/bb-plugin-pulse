@@ -1,4 +1,4 @@
-// The Capture runs, Sources and prompts, and Advanced settings sections, rendered through the
+// The General, Capture runs, Sources and prompts, and Advanced settings sections, rendered through the
 // SDK's frontend test harness: what shows by default, what a switch or disclosure reveals,
 // inline validation that never drops what was typed, immediate and explicit saves, and drafts
 // that survive a realtime refresh.
@@ -17,7 +17,7 @@ for (const key of ["window", "document", "HTMLElement", "Element", "Node", "Keyb
 const { loadPluginApp, renderSlot } = await import("@get-bb/plugin-sdk/testing/app");
 const { act, fireEvent } = await import("@testing-library/react");
 const { advancedOverrides } = await import("../components/pulse-settings.tsx");
-const { PULSE_SETTINGS_DEFAULTS, DEFAULT_CRON } = await import("../lib/pulse-settings.ts");
+const { PULSE_SETTINGS_DEFAULTS } = await import("../lib/pulse-settings.ts");
 const { DEFAULT_SOURCES } = await import("../lib/prompts.ts");
 const app = await loadPluginApp(() => import("../app.tsx"));
 
@@ -26,18 +26,20 @@ type Patch = import("../lib/pulse-settings.ts").PulseSettingsPatch;
 
 const START: State = {
   ...PULSE_SETTINGS_DEFAULTS,
+  project: "proj_1",
   projectId: "proj_1",
-  defaults: { sources: DEFAULT_SOURCES, hourlyCron: DEFAULT_CRON.hourly, dailyCron: DEFAULT_CRON.daily, weeklyCron: DEFAULT_CRON.weekly, section: "Pulse" },
+  projects: [{ id: "proj_1", name: "Pulse work", kind: "standard" }, { id: "proj_2", name: "Side project", kind: "standard" }, { id: "proj_personal", name: "Personal", kind: "personal" }],
+  defaults: { sources: DEFAULT_SOURCES, section: "Pulse" },
   systemTimeZone: "America/Toronto",
   loadedHome: "/home/sam/.config/pulse",
   reloadNeeded: { schedules: false, storeDir: false },
-  validation: { cronErrors: {}, sharedPins: {}, skillRuleWarnings: [] },
+  validation: { sharedPins: {}, skillRuleWarnings: [] },
 };
 
 const flush = async () => { await act(async () => {}); };
 
 /** Mount one section with a mutable server state; every write is recorded. */
-function mount(id: "capture-runs" | "sources-and-prompts" | "advanced", options: { state?: Partial<State>; set?: (patch: Patch, current: State) => State | Promise<State> } = {}) {
+function mount(id: "general" | "capture-runs" | "sources-and-prompts" | "advanced", options: { state?: Partial<State>; set?: (patch: Patch, current: State) => State | Promise<State> } = {}) {
   const server = { current: { ...START, ...options.state } as State };
   const patches: Patch[] = [];
   const section = app.settingsSections.find((s) => s.id === id)!;
@@ -58,13 +60,17 @@ function mount(id: "capture-runs" | "sources-and-prompts" | "advanced", options:
   return { slot, server, patches, type };
 }
 const text = (slot: { container: HTMLElement }) => slot.container.textContent ?? "";
+const zoneId = (slot: { getByLabelText: (label: string) => HTMLElement }) => slot.getByLabelText("Time zone").id;
 
 test("the sections describe themselves and their labels carry no rules in parentheses", async () => {
   const byId = Object.fromEntries(app.settingsSections.map((s) => [s.id, s]));
+  assert.equal(app.settingsSections[0]!.id, "general", "General is the first card");
+  assert.equal(byId["general"]!.title, "General");
+  assert.equal(byId["general"]!.description, "Project and name used by capture runs and agent threads.");
   assert.equal(byId["capture-runs"]!.description, "Model, permissions, and schedules for automated runs.");
   assert.equal(byId["sources-and-prompts"]!.description, "How agents reach Slack, Gmail, and Calendar, plus custom run instructions.");
   assert.equal(byId["advanced"]!.description, "Sidebar placement, agent skill rules, storage path, and pinned run threads.");
-  for (const id of ["capture-runs", "sources-and-prompts", "advanced"] as const) {
+  for (const id of ["general", "capture-runs", "sources-and-prompts", "advanced"] as const) {
     const { slot } = mount(id);
     try {
       await flush();
@@ -75,6 +81,126 @@ test("the sections describe themselves and their labels carry no rules in parent
     } finally {
       slot.lifecycle.unmount();
     }
+  }
+});
+
+/** No section may offer a way to type a schedule. */
+const assertNoCronControls = (slot: { container: HTMLElement; queryByRole: (role: string, options: { name: RegExp | string }) => unknown }) => {
+  assert.doesNotMatch(text(slot), /cron/i);
+  assert.equal(slot.queryByRole("button", { name: "Use default" }), null);
+  assert.equal(slot.container.querySelector('[aria-label*="cron" i], [id$="-cron"]'), null);
+};
+
+// ---- General ----
+
+test("General shows the project dropdown from bb's project list and the first name", async () => {
+  const { slot } = mount("general", { state: { userName: "Steve" } });
+  try {
+    await flush();
+    const select = slot.getByLabelText("Project") as HTMLSelectElement;
+    assert.equal(select.tagName, "SELECT");
+    assert.equal(select.value, "proj_1");
+    assert.deepEqual([...select.options].map((o) => [o.value, o.textContent]), [["proj_1", "Pulse work"], ["proj_2", "Side project"], ["proj_personal", "Personal"]]);
+    assert.ok(slot.getByText("Where Pulse creates capture run and agent threads. Required."));
+    const name = slot.getByLabelText("First name") as HTMLInputElement;
+    assert.equal(name.value, "Steve");
+    assert.equal(name.placeholder, "Sam");
+    assert.ok(slot.getByText('Used in prompts (for example, "what needs Sam"). Leave blank for "the user".'));
+    assert.equal(slot.container.querySelectorAll(".pulse-settings").length, 1, "one card, the same class as every other section");
+    assert.equal(slot.queryByRole("status"), null);
+    assertNoCronControls(slot);
+  } finally {
+    slot.lifecycle.unmount();
+  }
+});
+
+test("choosing a project saves at once", async () => {
+  const { slot, patches } = mount("general", { set: (patch, current) => ({ ...current, ...patch, projectId: patch.project ?? current.projectId }) });
+  try {
+    await flush();
+    fireEvent.change(slot.getByLabelText("Project"), { target: { value: "proj_2" } });
+    await flush();
+    assert.deepEqual(patches, [{ project: "proj_2" }]);
+    assert.equal((slot.getByLabelText("Project") as HTMLSelectElement).value, "proj_2");
+  } finally {
+    slot.lifecycle.unmount();
+  }
+});
+
+test("with no project saved the dropdown starts on a placeholder and says a project is required", async () => {
+  const { slot, patches } = mount("general", { state: { project: "", projectId: "" } });
+  try {
+    await flush();
+    const select = () => slot.getByLabelText("Project") as HTMLSelectElement;
+    assert.equal(select().value, "");
+    assert.equal(select().options[0]!.textContent, "Choose a project…");
+    assert.match(slot.getByRole("status").textContent ?? "", /Choose a project\. Capture runs and agent threads cannot start without one\./);
+    fireEvent.change(select(), { target: { value: "proj_personal" } });
+    await flush();
+    assert.deepEqual(patches, [{ project: "proj_personal" }]);
+    assert.equal([...select().options].some((o) => o.value === ""), false, "the placeholder goes once a project is chosen");
+    assert.equal(slot.queryByRole("status"), null);
+  } finally {
+    slot.lifecycle.unmount();
+  }
+});
+
+test("a saved project bb does not list stays selected and is never overwritten", async () => {
+  const { slot, patches, server } = mount("general", { state: { project: "proj_gone", projectId: "proj_gone" } });
+  try {
+    await flush();
+    const select = () => slot.getByLabelText("Project") as HTMLSelectElement;
+    assert.equal(select().value, "proj_gone");
+    assert.deepEqual([...select().options].map((o) => o.value), ["proj_gone", "proj_1", "proj_2", "proj_personal"]);
+    assert.match(slot.getByRole("status").textContent ?? "", /bb does not list the saved project proj_gone/);
+    // Re-selecting the same value writes nothing.
+    fireEvent.change(select(), { target: { value: "proj_gone" } });
+    await flush();
+    assert.deepEqual(patches, []);
+
+    // bb could not list projects at all: the saved id is the only option, with no warning.
+    server.current = { ...server.current, projects: [] };
+    await slot.behavior.emitRealtime("pulse-changed", {});
+    await flush();
+    assert.deepEqual([...select().options].map((o) => o.value), ["proj_gone"]);
+    assert.equal(select().value, "proj_gone");
+    assert.equal(slot.queryByRole("status"), null);
+    assert.deepEqual(patches, []);
+  } finally {
+    slot.lifecycle.unmount();
+  }
+});
+
+test("the first name saves on blur, trimmed, and can be cleared", async () => {
+  const { slot, patches, type } = mount("general");
+  try {
+    await flush();
+    const name = () => slot.getByLabelText("First name") as HTMLInputElement;
+    type(name(), "  Steve ");
+    assert.deepEqual(patches, [], "nothing is sent while typing");
+    fireEvent.blur(name());
+    await flush();
+    assert.deepEqual(patches, [{ userName: "Steve" }]);
+    assert.equal(name().value, "Steve");
+
+    type(name(), "");
+    fireEvent.keyDown(name(), { key: "Enter" });
+    await flush();
+    assert.deepEqual(patches.at(-1), { userName: "" });
+    assert.equal(name().value, "");
+  } finally {
+    slot.lifecycle.unmount();
+  }
+});
+
+test("General shows a load failure as a status", async () => {
+  const section = app.settingsSections.find((s) => s.id === "general")!;
+  const slot = renderSlot(section, {}, { rpc: { pulse_settings_get: () => { throw new Error("server restarting"); } } });
+  try {
+    await flush();
+    assert.match(slot.getByRole("status").textContent ?? "", /General settings could not be loaded: server restarting/);
+  } finally {
+    slot.lifecycle.unmount();
   }
 });
 
@@ -93,8 +219,13 @@ test("Capture runs shows the model, permission mode, three runs and the time zon
     for (const name of ["Hourly run", "Daily run", "Weekly run"]) {
       assert.equal(slot.getByRole("switch", { name }).getAttribute("aria-checked"), "true");
     }
-    assert.match(text(slot), /Every 2 hours from 8 AM to 6 PM on weekdays\. Runs on server time\. Skips a slot within 45 minutes of a Daily or Weekly run\./);
-    assert.match(text(slot), /At 4:30 PM on weekdays\. Runs on server time\./);
+    assert.ok(slot.getByText("Every 2 hours from 8 AM to 6 PM on weekdays (server time). Skips a slot within 45 minutes of a Daily or Weekly run."));
+    assert.ok(slot.getByText("Weekdays at 4:30 PM (server time)."));
+    assert.ok(slot.getByText("Fridays at 3:00 PM (server time)."));
+    // Model, permission mode, three runs, time zone: six rows and nothing folded under a run.
+    assert.equal(slot.container.querySelectorAll(".pulse-settings__row").length, 6);
+    assert.deepEqual([...slot.container.querySelectorAll("input.pulse-settings__input")].map((el) => el.id), [zoneId(slot)], "the time zone is the only Pulse text field");
+    assertNoCronControls(slot);
     const zone = slot.getByLabelText("Time zone") as HTMLInputElement;
     assert.equal(zone.value, "");
     assert.equal(zone.placeholder, "America/Toronto");
@@ -118,94 +249,73 @@ test("the permission mode saves as soon as it changes", async () => {
   }
 });
 
-test("a run's cron field shows only while the run is on; off saves an empty cron and on restores it", async () => {
-  const { slot, patches } = mount("capture-runs", { state: { dailyCron: "15 9 * * *", weeklyCron: "" } });
+test("each run is one switch: off shows Off, on shows the built-in schedule, and both save a boolean", async () => {
+  const { slot, patches } = mount("capture-runs", { state: { weeklyEnabled: false } });
   try {
     await flush();
-    assert.equal((slot.getByLabelText("Daily run cron expression") as HTMLInputElement).value, "15 9 * * *");
-    assert.match(text(slot), /Custom schedule\. Runs on server time\./);
-    assert.equal(slot.queryByLabelText("Weekly run cron expression"), null, "an off run hides its schedule");
-    assert.equal(slot.getByRole("switch", { name: "Weekly run" }).getAttribute("aria-checked"), "false");
+    const run = (name: string) => slot.getByRole("switch", { name });
+    const describedBy = (name: string) => slot.container.ownerDocument.getElementById(run(name).getAttribute("aria-describedby")!)!.textContent;
+    assert.equal(run("Weekly run").getAttribute("aria-checked"), "false");
+    assert.equal(describedBy("Weekly run"), "Off");
+    assert.equal(describedBy("Daily run"), "Weekdays at 4:30 PM (server time).");
 
-    fireEvent.click(slot.getByRole("switch", { name: "Daily run" }));
+    fireEvent.click(run("Daily run"));
     await flush();
-    assert.deepEqual(patches.at(-1), { dailyCron: "" });
-    assert.equal(slot.queryByLabelText("Daily run cron expression"), null);
-    assert.equal(slot.getByRole("switch", { name: "Daily run" }).getAttribute("aria-checked"), "false");
+    assert.deepEqual(patches, [{ dailyEnabled: false }]);
+    assert.equal(run("Daily run").getAttribute("aria-checked"), "false");
+    assert.equal(describedBy("Daily run"), "Off");
 
-    fireEvent.click(slot.getByRole("switch", { name: "Daily run" }));
+    fireEvent.click(run("Daily run"));
     await flush();
-    assert.deepEqual(patches.at(-1), { dailyCron: "15 9 * * *" }, "the schedule it had comes back");
-    assert.equal((slot.getByLabelText("Daily run cron expression") as HTMLInputElement).value, "15 9 * * *");
+    assert.deepEqual(patches.at(-1), { dailyEnabled: true });
+    assert.equal(describedBy("Daily run"), "Weekdays at 4:30 PM (server time).");
 
-    // A run that was off when the page opened has nothing to remember: it takes the default.
-    fireEvent.click(slot.getByRole("switch", { name: "Weekly run" }));
+    fireEvent.click(run("Weekly run"));
     await flush();
-    assert.deepEqual(patches.at(-1), { weeklyCron: DEFAULT_CRON.weekly });
-    assert.match(text(slot), /Fridays at 3 PM\. Runs on server time\./);
+    assert.deepEqual(patches.at(-1), { weeklyEnabled: true });
+    assert.equal(describedBy("Weekly run"), "Fridays at 3:00 PM (server time).");
+
+    fireEvent.click(run("Hourly run"));
+    await flush();
+    assert.deepEqual(patches.at(-1), { hourlyEnabled: false });
+    assert.equal(describedBy("Hourly run"), "Off");
+
+    for (const patch of patches) for (const value of Object.values(patch)) assert.equal(typeof value, "boolean");
+    assertNoCronControls(slot);
   } finally {
     slot.lifecycle.unmount();
   }
 });
 
-test("an invalid cron is reported inline, kept in the field and never sent", async () => {
-  const { slot, patches, type } = mount("capture-runs");
-  try {
-    await flush();
-    const field = () => slot.getByLabelText("Hourly run cron expression") as HTMLInputElement;
-    type(field(), "99 * * * *");
-    await flush();
-    assert.match(slot.getByRole("alert").textContent ?? "", /^Not saved: /);
-    assert.equal(field().getAttribute("aria-invalid"), "true");
-    fireEvent.blur(field());
-    await flush();
-    assert.deepEqual(patches, [], "nothing invalid reaches the server");
-    assert.equal(field().value, "99 * * * *", "the text is still there to fix");
-
-    type(field(), "");
-    fireEvent.blur(field());
-    await flush();
-    assert.match(slot.getByRole("alert").textContent ?? "", /turn this run off/);
-    assert.deepEqual(patches, []);
-
-    type(field(), " 0 9 * * 1-5 ");
-    await flush();
-    assert.equal(slot.queryByRole("alert"), null);
-    fireEvent.keyDown(field(), { key: "Enter" });
-    await flush();
-    assert.deepEqual(patches, [{ hourlyCron: "0 9 * * 1-5" }]);
-    assert.equal(field().value, "0 9 * * 1-5");
-
-    fireEvent.click(slot.getByRole("button", { name: "Use default" }));
-    await flush();
-    assert.deepEqual(patches.at(-1), { hourlyCron: DEFAULT_CRON.hourly });
-    assert.equal(slot.queryByRole("button", { name: "Use default" }), null);
-  } finally {
-    slot.lifecycle.unmount();
+test("no run shows a cron field or a Use default button, on or off", async () => {
+  for (const state of [{}, { hourlyEnabled: false, dailyEnabled: false, weeklyEnabled: false }]) {
+    const { slot } = mount("capture-runs", { state });
+    try {
+      await flush();
+      assert.equal(slot.queryByText("Cron expression"), null);
+      for (const name of ["Hourly run", "Daily run", "Weekly run"]) assert.equal(slot.queryByLabelText(`${name} cron expression`), null);
+      assert.equal(slot.container.querySelectorAll(".pulse-settings__input--mono").length, 0);
+      assertNoCronControls(slot);
+    } finally {
+      slot.lifecycle.unmount();
+    }
   }
 });
 
 test("Escape puts the saved value back without saving", async () => {
-  const { slot, patches, type } = mount("capture-runs");
+  const { slot, patches, type } = mount("capture-runs", { state: { timeZone: "Europe/Paris" } });
   try {
     await flush();
-    const field = slot.getByLabelText("Daily run cron expression") as HTMLInputElement;
+    const field = slot.getByLabelText("Time zone") as HTMLInputElement;
     type(field, "nonsense");
+    await flush();
+    assert.match(slot.getByRole("alert").textContent ?? "", /^Not saved: /);
+    assert.equal(field.getAttribute("aria-invalid"), "true");
     fireEvent.keyDown(field, { key: "Escape" });
     await flush();
-    assert.equal(field.value, DEFAULT_CRON.daily);
+    assert.equal(field.value, "Europe/Paris");
     assert.equal(slot.queryByRole("alert"), null);
     assert.deepEqual(patches, []);
-  } finally {
-    slot.lifecycle.unmount();
-  }
-});
-
-test("a schedule the server already holds as invalid says so", async () => {
-  const { slot } = mount("capture-runs", { state: { weeklyCron: "61 * * * *", validation: { ...START.validation, cronErrors: { weekly: "minute 61 is out of range" } } } });
-  try {
-    await flush();
-    assert.match(slot.getByRole("alert").textContent ?? "", /This schedule is not valid: minute 61 is out of range/);
   } finally {
     slot.lifecycle.unmount();
   }
@@ -436,7 +546,7 @@ test("Advanced shows skill rule warnings, the store reload notice and a shared p
     state: {
       skillRules: "no pattern here", storeDir: "~/pulse-two", hourlyThread: "thr_same", weeklyThread: "thr_same",
       reloadNeeded: { schedules: false, storeDir: true },
-      validation: { cronErrors: {}, sharedPins: { weekly: "hourly" }, skillRuleWarnings: ["skill rule ignored: no pattern here"] },
+      validation: { sharedPins: { weekly: "hourly" }, skillRuleWarnings: ["skill rule ignored: no pattern here"] },
     },
   });
   try {

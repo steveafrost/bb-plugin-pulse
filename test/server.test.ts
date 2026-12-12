@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import plugin from "../server.ts";
+import { plugin } from "./fake-bb.ts";
 import * as store from "../lib/store.mjs";
 import { fakeBb as richBb, makeQueueEntry } from "./fake-bb.ts";
 
@@ -144,7 +144,8 @@ test("a finished action thread settles to ready with its Ready line", async () =
 test("a changed schedule shows as pending reload, not paused, until reload", async () => {
   const f = fakeBb();
   await plugin(f.bb as never);
-  f.changeSettings({ hourlyCron: "0 * * * *" });
+  // Turning a run off is the only schedule change a user can make; bb cannot unschedule it live.
+  await f.rpc.pulse_settings_set!({ hourlyEnabled: false });
   const snap = await f.rpc.pulse_snapshot!(null);
   const hourly = snap.automations.find((a: { run: string }) => a.run === "hourly");
   assert.equal(hourly.pendingReload, true);

@@ -57,8 +57,9 @@ function mount(
   return { slot, stored: () => stored };
 }
 
-test("registers the four settings sections, with the model picker in Capture runs", () => {
+test("registers the five settings sections, General first, with the model picker in Capture runs", () => {
   assert.deepEqual(app.settingsSections.map((s) => [s.id, s.title]), [
+    ["general", "General"],
     ["capture-runs", "Capture runs"],
     ["sources-and-prompts", "Sources and prompts"],
     ["task-integration", "Task integration"],

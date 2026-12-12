@@ -8,7 +8,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
-import plugin from "../server.ts";
+import { plugin } from "./fake-bb.ts";
 import * as store from "../lib/store.mjs";
 
 import { cronAt, fakeBb, makeQueueEntry, MIN, settle, type Fn } from "./fake-bb.ts";
