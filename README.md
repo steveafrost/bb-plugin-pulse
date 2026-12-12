@@ -34,7 +34,7 @@ store; the panel sorts them into **Now**, **Next**, **Later** and **Nice to Know
 ## Setup
 
 1. Install, then open **Settings › Plugins › Pulse**.
-2. Pick a **project** for the run and agent threads.
+2. In **General**, pick a **project** for the run and agent threads.
 3. In **Sources and prompts**, say how agents reach Slack, Gmail and Calendar on your machine (MCP
    servers, CLIs or other plugins). Pulse has no connectors of its own; it relies on the tools your
    agents already have.
@@ -42,9 +42,9 @@ store; the panel sorts them into **Now**, **Next**, **Later** and **Nice to Know
    [iCloud](docs/sources/icloud.md), [Google Workspace](docs/sources/google.md) and
    [Microsoft 365](docs/sources/microsoft.md), plus the ID-prefix and read-only rules that apply to
    any provider.
-4. Optional: your first name; house rules in **Sources and prompts**; the model, permission mode,
-   three schedules and time zone in **Capture runs** (a run's switch turns it off, and its cron
-   field shows while it is on); and, under **Advanced**, a sidebar section, skill rules for agent
+4. Optional: your first name in **General**; house rules in **Sources and prompts**; the model,
+   permission mode, a switch for each of the three runs and the time zone in **Capture runs**; and,
+   under **Advanced**, a sidebar section, skill rules for agent
    threads (`skill-name | why | regex`, one per line), a store directory and existing threads to pin
    runs to.
 5. `bb plugin reload pulse`, then press **Run now**.
@@ -52,8 +52,8 @@ store; the panel sorts them into **Now**, **Next**, **Later** and **Nice to Know
 Runs call the bundled CLI from a shell, so the run thread needs permission to run commands: set
 **Permission mode for capture runs** if your thread default asks first.
 
-The default schedules are Hourly every two hours from 8 AM to 6 PM on weekdays, Daily at 4:30 PM on
-weekdays and Weekly at 3 PM on Fridays (server time). An Hourly slot within 45 minutes of a Daily or
+The schedules are built in: Hourly every two hours from 8 AM to 6 PM on weekdays, Daily at 4:30 PM on
+weekdays and Weekly at 3 PM on Fridays (server time). Each run has a switch; there is no custom cron. An Hourly slot within 45 minutes of a Daily or
 Weekly run is skipped, since that run covers it. A run that was due while bb was quit or Pulse was
 reloading runs when Pulse loads again (within a day). A run whose turn fails is retried once five
 minutes later; after that, the run menu shows the failure, and a sent run that never logs shows as

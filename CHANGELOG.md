@@ -2,6 +2,18 @@
 
 Notable changes to Pulse, newest first. Source releases are tagged `vX.Y.Z`.
 
+## 0.1.33
+
+### Changed
+
+- **Project** and **First name** moved from bb's native Configuration card to a new **General** section, the first of five. Pulse now declares no native setting, so every card on its settings page has the same background and border. Project is a dropdown of bb's projects; a saved project that bb does not list stays selected.
+- Saved values move on their own, from any earlier version. On the first load, Pulse copies the native project and first name into the `pulseSettings` kv row (and, from 0.1.31 or earlier, the other thirteen settings in the same load). A value already in the row is kept. On that load the old fields still show in Configuration, marked as moved; the card goes away on the next load.
+- `bb plugin config pulse` has no keys after the move. Read and change every setting with `pulse_settings_get` and `pulse_settings_set`, which now also carry `project`, `userName` and the project list.
+
+### Removed
+
+- Custom cron schedules. **Hourly run**, **Daily run** and **Weekly run** are switches on built-in schedules (every 2 hours from 8 AM to 6 PM on weekdays; weekdays at 4:30 PM; Fridays at 3:00 PM; server time). The settings `hourlyCron`, `dailyCron` and `weeklyCron` became `hourlyEnabled`, `dailyEnabled` and `weeklyEnabled`. A saved cron, default or custom, becomes "on" with the built-in schedule; an empty one stays "off". `validation.cronErrors` is gone from the settings RPCs.
+
 ## 0.1.32
 
 ### Changed

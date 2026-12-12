@@ -8,7 +8,7 @@ Pulse is a panel in the bb nav rail. It lists what needs you from Slack, Gmail a
 
 ## How it works
 
-Pulse schedules three capture runs, each with its own cron.
+Pulse schedules three capture runs, each on a built-in schedule with its own switch.
 
 - Hourly runs every two hours, 8 AM to 6 PM on weekdays.
 - Daily runs at 4:30 PM on weekdays.
@@ -24,5 +24,5 @@ Items carry stable source IDs, so a run updates an existing item and does not ad
 
 - Your agents need their own access to Slack, Gmail and Google Calendar, through MCP servers, CLIs or other plugins. Pulse has no connectors. Describe the tools in the settings. Every run and agent prompt includes that text.
 - Pick a project for the threads in the settings. Runs call the bundled CLI from a shell, so the run thread needs permission to run commands.
-- Optional settings: your first name, house rules for runs, a model and reasoning level, cron schedules, a time zone, a store directory, and skill rules that load your installed skills into agent threads.
+- Optional settings: your first name, house rules for runs, a model and reasoning level, a switch per run, a time zone, a store directory, and skill rules that load your installed skills into agent threads.
 - Every run is an agent turn on your provider. Each schedule uses your model quota.

@@ -4,6 +4,7 @@ import { afterEach } from "node:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { createPulseServer, type PulseInternalOptions } from "../server.ts";
 
 // A settings row with no store directory falls back to $PULSE_HOME, then ~/.config/pulse. Point
 // that fallback at a scratch directory, so no server test can ever write to the real store.
@@ -31,6 +32,24 @@ export const makeQueueEntry = (row: Partial<QueuedRow> & { id: string }): Queued
 
 export const MIN = 60_000;
 
+/**
+ * Users cannot set a cron: each run is on or off, on a built-in schedule. Schedule tests still need
+ * a tick a few minutes from now, so a `hourlyCron`/`dailyCron`/`weeklyCron` passed to `fakeBb` (or
+ * to `changeSettings`) does two things. It is the legacy native value, so an empty one migrates to
+ * "off" as it did for real installs. A non-empty one also becomes that run's schedule through the
+ * server's internal option, which no setting or RPC can reach.
+ */
+const CRON_KEYS = { hourlyCron: "hourly", dailyCron: "daily", weeklyCron: "weekly" } as const;
+const internals = new WeakMap<object, PulseInternalOptions>();
+const testCron = (cron: NonNullable<PulseInternalOptions["cron"]>, values: Record<string, unknown>) => {
+  for (const [key, run] of Object.entries(CRON_KEYS)) {
+    const value = values[key];
+    if (typeof value === "string" && value.trim()) cron[run] = value.trim();
+  }
+};
+/** Load the plugin on a fake bb, with that fake's test schedules. */
+export const plugin = (bb: unknown) => createPulseServer(bb as never, internals.get(bb as object));
+
 export function fakeBb({ threads: seed = {}, overrides = {}, settings: initial = {}, kv: kvSeed = {} }: { threads?: Record<string, Partial<Thread>>; overrides?: Record<string, Fn>; settings?: Record<string, unknown>; kv?: Record<string, unknown> } = {}) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "pulse-srv-"));
   const kv = new Map<string, unknown>(Object.entries(kvSeed));
@@ -51,6 +70,8 @@ export function fakeBb({ threads: seed = {}, overrides = {}, settings: initial =
   };
   for (const [id, t] of Object.entries(seed)) Object.assign(thread(id), t);
   let spawned = 0;
+  const cron: NonNullable<PulseInternalOptions["cron"]> = {};
+  testCron(cron, initial);
   let values: Record<string, unknown> = {};
   let declared: string[] = [];
   /** Every descriptor map passed to `bb.settings.define`, in call order. */
@@ -80,6 +101,7 @@ export function fakeBb({ threads: seed = {}, overrides = {}, settings: initial =
     "threads.retry": () => ({ kind: "queued" }),
     "threads.list": () => [],
     "threads.experimental_listPluginMetadata": () => ({ threads: [] }),
+    "projects.list": () => [{ id: "proj_1", name: "Pulse work", kind: "standard" }, { id: "proj_personal", name: "Personal", kind: "personal" }],
     "plugins.list": () => ({ plugins: [{ id: "jev", enabled: true, status: "running" }] }),
     "plugins.callRpc": ({ pluginId }: { pluginId: string }) => { if (pluginId === "tasks") throw new Error("plugin unavailable"); return {}; },
     "queued.list": ({ threadId }: { threadId: string }) => queues.get(threadId) ?? [],
@@ -115,6 +137,7 @@ export function fakeBb({ threads: seed = {}, overrides = {}, settings: initial =
       threads: { ...threadsArea, queuedMessages: area("queued", ["list", "update", "delete"]) },
       threadSections: { list: async () => [{ id: "sec_1", name: "Pulse" }], create: async () => ({ id: "sec_1" }) },
       plugins: area("plugins", ["callRpc", "list"]),
+      projects: area("projects", ["list"]),
     },
     log: { info: (m: string) => void infos.push(m), warn: (m: string) => void warns.push(m) },
     background: {
@@ -131,7 +154,7 @@ export function fakeBb({ threads: seed = {}, overrides = {}, settings: initial =
     count: (name: string) => calls[name]?.length ?? 0,
     sends: () => (calls["threads.send"] ?? []).map(([a]) => (a as { threadId: string }).threadId),
     emit: async (name: string, payload: unknown) => { for (const f of events[name] ?? []) await f(payload); },
-    changeSettings: (next: Record<string, unknown>) => { values = onlyDeclared({ ...values, ...next }); onChange.forEach((f) => f({ ...values })); },
+    changeSettings: (next: Record<string, unknown>) => { testCron(cron, next); values = onlyDeclared({ ...values, ...next }); onChange.forEach((f) => f({ ...values })); },
     tick: async (run: string) => schedules[`run-${run}`]!.fn(),
     automation: async (run: string) => (await rpc.pulse_snapshot!(null)).automations.find((a: { run: string }) => a.run === run),
     /** Run the reconcile service's first pass (catch-up + housekeeping), then stop it. */
@@ -143,6 +166,7 @@ export function fakeBb({ threads: seed = {}, overrides = {}, settings: initial =
       await done;
     },
   };
+  internals.set(bb, { cron });
   live.push(async () => { for (const d of disposers) await d(); });
   return loaded;
 }

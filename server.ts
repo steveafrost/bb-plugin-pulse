@@ -28,8 +28,8 @@ import { actionPrompt, readySummary, type ActionContext } from "./lib/action";
 import { createTasks, taskContract } from "./lib/tasks";
 import { createTaskSettings, taskSettingsContract } from "./lib/task-settings";
 import {
-  DEFAULT_CRON, DEFAULT_SECTION, PULSE_SETTINGS_KEY, PULSE_SETTINGS_MIGRATED_KEY, PULSE_SETTING_KEYS,
-  normalizePulseSettings, pulseSettingsContract, type PulseSettings, type PulseSettingsState,
+  DEFAULT_CRON, DEFAULT_SECTION, PULSE_GENERAL_MIGRATED_KEY, PULSE_SETTINGS_KEY, PULSE_SETTINGS_MIGRATED_KEY, RUN_ENABLED_KEYS,
+  legacyPatch, normalizePulseSettings, pulseSettingsContract, type PulseSettings, type PulseSettingsState,
 } from "./lib/pulse-settings";
 
 export { actionPrompt, readySummary, type ActionContext };
@@ -126,21 +126,39 @@ export const rpcContract = defineRpcContract({
   pulse_action_seen: { input: z.object({ id: z.string().min(3).max(400) }), output: z.any() },
 });
 
+/**
+ * Internals that no setting, RPC or CLI can reach. Tests use `cron` to put a run's tick a few
+ * minutes away from now; a loaded plugin always gets the built-in schedules.
+ */
+export type PulseInternalOptions = { cron?: Partial<Record<RunName, string>> };
+
 export default async function plugin(bb: BbPluginApi) {
+  return createPulseServer(bb);
+}
+
+export async function createPulseServer(bb: BbPluginApi, internal: PulseInternalOptions = {}) {
   const kv = bb.storage.kv;
   const migrationKey = `${CAPTURE_MODEL_KEY}:legacy-settings-migrated`;
   const migrationPending = (await kv.get<boolean>(migrationKey)) !== true;
   const readLegacy = migrationPending && (await kv.get(CAPTURE_MODEL_KEY)) === undefined;
-  // The thirteen settings that moved to the `pulseSettings` kv row. They are declared as native
-  // fields only on the one load that copies their saved values; after that the native page shows
-  // just the project and the first name, and the settings sections own the rest.
+  // Every setting lives in the `pulseSettings` kv row. bb's native page held them before, and they
+  // moved in two stages: thirteen settings in 0.1.32, then the project and the first name. A native
+  // key is declared only on the one load that copies its saved value. Once every stage is done,
+  // Pulse declares nothing, so bb shows no Configuration card above the settings sections.
+  const storedSettings = await kv.get(PULSE_SETTINGS_KEY);
   const settingsMigrationPending = (await kv.get<boolean>(PULSE_SETTINGS_MIGRATED_KEY)) !== true;
-  const readLegacySettings = settingsMigrationPending && (await kv.get(PULSE_SETTINGS_KEY)) === undefined;
+  const readLegacySettings = settingsMigrationPending && storedSettings === undefined;
+  const generalMigrationPending = (await kv.get<boolean>(PULSE_GENERAL_MIGRATED_KEY)) !== true;
+  const readLegacyGeneral = generalMigrationPending || readLegacySettings;
   const MOVED = "Moved to the Pulse settings sections below. This field goes away the next time Pulse loads.";
-  const settings = bb.settings.define({
-    project: { type: "project", label: "Project", description: "Where Pulse creates capture run and agent threads. Required." },
-    userName: { type: "string", label: "First name", description: "Used in prompts (for example, \"what needs Sam\"). Leave blank for \"the user\".", default: "" },
+  const legacyDescriptors = {
     // Same keys, types and defaults as before the move, so `settings.get()` returns what was saved.
+    ...(readLegacyGeneral
+      ? {
+          project: { type: "project" as const, label: "Project", description: MOVED },
+          userName: { type: "string" as const, label: "First name", description: MOVED, default: "" },
+        }
+      : {}),
     ...(readLegacySettings
       ? {
           sources: { type: "string" as const, experimental_multiline: true, default: DEFAULT_SOURCES, label: "Source access", description: MOVED },
@@ -179,19 +197,23 @@ export default async function plugin(bb: BbPluginApi) {
           },
         }
       : {}),
-  });
-  type Values = Awaited<ReturnType<typeof settings.get>>;
+  };
+  // An empty definition would still draw an empty native card: declare nothing at all instead.
+  const settings = Object.keys(legacyDescriptors).length > 0 ? bb.settings.define(legacyDescriptors) : null;
+  type Values = Record<string, unknown>;
   const validTimeZone = (timeZone: string) => { try { new Intl.DateTimeFormat("en-US", { timeZone }); return true; } catch { return false; } };
-  const readConfig = (v: Values, s: PulseSettings) => {
+  /** A run that is on fires on its built-in schedule; a run that is off has no schedule. */
+  const cronOf = (run: RunName, s: PulseSettings) => (s[RUN_ENABLED_KEYS[run]] ? (internal.cron?.[run] ?? DEFAULT_CRON[run]).trim() : "");
+  const readConfig = (s: PulseSettings) => {
     const timeZone = s.timeZone.trim() || systemTimeZone();
     return {
-      projectId: (v.project ?? "").trim(),
-      user: v.userName.trim() || "the user",
+      projectId: s.project.trim(),
+      user: s.userName.trim() || "the user",
       sources: s.sources.trim() || DEFAULT_SOURCES,
       instructions: s.instructions,
       skillRules: parseSkillRules(s.skillRules, (m) => bb.log.warn(m)) as SkillRule[],
       permissionMode: (s.permissionMode === "default" ? "" : s.permissionMode) as "" | "accept-edits" | "auto" | "full",
-      cron: { hourly: s.hourlyCron.trim(), daily: s.dailyCron.trim(), weekly: s.weeklyCron.trim() } as Record<RunName, string>,
+      cron: { hourly: cronOf("hourly", s), daily: cronOf("daily", s), weekly: cronOf("weekly", s) } as Record<RunName, string>,
       section: s.section.trim(),
       timeZone: (() => { if (validTimeZone(timeZone)) return timeZone; bb.log.warn(`bad time zone "${timeZone}"`); return systemTimeZone(); })(),
       // Absolute, so the panel and the run's shell (which runs in the project cwd) share one store.
@@ -218,11 +240,11 @@ export default async function plugin(bb: BbPluginApi) {
   };
   const deadPinnedKey = (name: RunName) => `deadPinned:${name}`;
   let pinClears: Promise<void> = Promise.resolve();
-  const initialSettings = await settings.get();
+  const initialSettings: Values = settings ? await settings.get() : {};
   if (migrationPending) {
     if (readLegacy) {
-      const model = initialSettings.model?.trim() ?? "";
-      const reasoning = initialSettings.reasoningLevel ?? "default";
+      const model = typeof initialSettings.model === "string" ? initialSettings.model.trim() : "";
+      const reasoning = typeof initialSettings.reasoningLevel === "string" ? initialSettings.reasoningLevel : "default";
       if ((model || reasoning !== "default") && (await kv.get(CAPTURE_MODEL_KEY)) === undefined) {
         await kv.set(CAPTURE_MODEL_KEY, {
           providerId: "",
@@ -234,23 +256,30 @@ export default async function plugin(bb: BbPluginApi) {
     await kv.set(migrationKey, true);
   }
   let captureModel = normalizeCaptureModel(await bb.storage.kv.get(CAPTURE_MODEL_KEY));
-  /** The native values of the moved keys, as last seen. Only read on the migration load. */
-  const legacyOf = (v: Values): Partial<Record<keyof PulseSettings, unknown>> => {
-    const raw = v as Record<string, unknown>;
-    return Object.fromEntries(PULSE_SETTING_KEYS.filter((key) => key in raw).map((key) => [key, raw[key]]));
-  };
+  /** The native values of the moved keys, as last seen and in the row's shape. Empty once migrated. */
+  let lastLegacy = legacyPatch(initialSettings);
   let pulseSettings: PulseSettings;
-  let lastLegacy = legacyOf(initialSettings);
   if (readLegacySettings) {
+    // Up to 0.1.31: nothing was copied yet, so every native value moves on this load.
     pulseSettings = normalizePulseSettings(lastLegacy);
-    await kv.set(PULSE_SETTINGS_KEY, pulseSettings);
   } else {
-    pulseSettings = normalizePulseSettings(await kv.get(PULSE_SETTINGS_KEY));
+    // The row wins. It also drops the cron strings a 0.1.32 row carries, keeping each run on or off.
+    pulseSettings = normalizePulseSettings(storedSettings);
+    if (generalMigrationPending) {
+      // 0.1.32: the row exists, but the project and first name are still native values. A value
+      // already in the row is newer than the native one and stays.
+      for (const key of ["project", "userName"] as const) {
+        const native = lastLegacy[key];
+        if (!pulseSettings[key] && typeof native === "string") pulseSettings[key] = native.trim();
+      }
+    }
   }
-  // After the row: a load that dies between the two writes finds the row and skips the copy.
+  if (JSON.stringify(storedSettings) !== JSON.stringify(pulseSettings)) await kv.set(PULSE_SETTINGS_KEY, pulseSettings);
+  // After the row: a load that dies between the writes finds the row, keeps it, and only fills a
+  // project or first name the row still lacks.
   if (settingsMigrationPending) await kv.set(PULSE_SETTINGS_MIGRATED_KEY, true);
-  let nativeValues = initialSettings;
-  let config = readConfig(nativeValues, pulseSettings);
+  if (generalMigrationPending) await kv.set(PULSE_GENERAL_MIGRATED_KEY, true);
+  let config = readConfig(pulseSettings);
   const home = config.home;
   const loadedCron = { ...config.cron };
   const loadedWithoutProject = !config.projectId;
@@ -260,6 +289,23 @@ export default async function plugin(bb: BbPluginApi) {
     const result = settingsTail.then(operation, operation);
     settingsTail = result.then(() => undefined, () => undefined);
     return result;
+  };
+  /** bb's projects for the Project dropdown. A failed or missing list never blocks the settings. */
+  const listProjects = async (): Promise<PulseSettingsState["projects"]> => {
+    try {
+      const result: unknown = await bb.sdk?.projects?.list?.({ includePersonal: true });
+      const rows = Array.isArray(result) ? result : ((result as { projects?: unknown } | null | undefined)?.projects ?? []);
+      if (!Array.isArray(rows)) return [];
+      return rows.flatMap((row) => {
+        const project = row as { id?: unknown; name?: unknown; kind?: unknown } | null;
+        if (typeof project?.id !== "string" || !project.id) return [];
+        const name = typeof project.name === "string" && project.name.trim() ? project.name.trim() : project.id;
+        return [{ id: project.id, name, ...(project.kind === "personal" || project.kind === "standard" ? { kind: project.kind } : {}) }];
+      });
+    } catch (error) {
+      bb.log.warn(`could not list projects: ${message(error)}`);
+      return [];
+    }
   };
   /** What follows any change to the live config, from the native page or the settings sections. */
   const configChanged = (prev: typeof config) => {
@@ -278,46 +324,39 @@ export default async function plugin(bb: BbPluginApi) {
     }
     publish();
   };
-  settings.onChange((next) => {
-    nativeValues = next;
-    if (readLegacySettings) {
-      // On the migration load the moved keys are still native fields. Follow an edit made there,
-      // but only the keys that changed: an unrelated change (the project, say) carries the old
-      // native values and must not undo an edit made in the settings sections since.
-      const incoming = legacyOf(next);
-      const changed = PULSE_SETTING_KEYS.filter((key) => key in incoming && incoming[key] !== lastLegacy[key]);
-      lastLegacy = incoming;
-      if (changed.length) {
-        pulseSettings = normalizePulseSettings({ ...pulseSettings, ...Object.fromEntries(changed.map((key) => [key, incoming[key]])) });
-        // Reads the row at write time, so it also carries anything saved while this waited.
-        void serializeSettings(() => kv.set(PULSE_SETTINGS_KEY, pulseSettings)).catch((error) => bb.log.warn(`could not save Pulse settings: ${message(error)}`));
-      }
+  settings?.onChange((next: Values) => {
+    // On a migration load the moved keys are still native fields. Follow an edit made there, but
+    // only the keys that changed: an unrelated change carries the old native values and must not
+    // undo an edit made in the settings sections since.
+    const incoming = legacyPatch(next);
+    const changed = Object.keys(incoming).filter((key) => incoming[key] !== lastLegacy[key]);
+    lastLegacy = incoming;
+    if (changed.length) {
+      pulseSettings = normalizePulseSettings({ ...pulseSettings, ...Object.fromEntries(changed.map((key) => [key, incoming[key]])) });
+      // Reads the row at write time, so it also carries anything saved while this waited.
+      void serializeSettings(() => kv.set(PULSE_SETTINGS_KEY, pulseSettings)).catch((error) => bb.log.warn(`could not save Pulse settings: ${message(error)}`));
     }
     const prev = config;
-    config = readConfig(next, pulseSettings);
+    config = readConfig(pulseSettings);
     configChanged(prev);
   });
   /** The settings sections' view: the saved row, plus what the server knows about it. */
-  const settingsState = (): PulseSettingsState => {
-    const cronErrors: Partial<Record<RunName, string>> = {};
-    for (const run of RUN_NAMES) {
-      const problem = config.cron[run] ? cronError(config.cron[run]) : null;
-      if (problem) cronErrors[run] = problem;
-    }
+  const settingsState = async (): Promise<PulseSettingsState> => {
+    const projects = await listProjects();
     const skillRuleWarnings: string[] = [];
     parseSkillRules(pulseSettings.skillRules, (m) => skillRuleWarnings.push(m));
     const zone = pulseSettings.timeZone.trim();
     return {
       ...pulseSettings,
       projectId: config.projectId,
-      defaults: { sources: DEFAULT_SOURCES, hourlyCron: DEFAULT_CRON.hourly, dailyCron: DEFAULT_CRON.daily, weeklyCron: DEFAULT_CRON.weekly, section: DEFAULT_SECTION },
+      projects,
+      defaults: { sources: DEFAULT_SOURCES, section: DEFAULT_SECTION },
       systemTimeZone: systemTimeZone(),
       loadedHome: home,
       // The same two conditions the server logs and the panel shows: bb cannot reschedule or move
       // the store without a reload.
       reloadNeeded: { schedules: RUN_NAMES.some((r) => config.cron[r] !== loadedCron[r]), storeDir: config.home !== home },
       validation: {
-        cronErrors,
         ...(zone && !validTimeZone(zone) ? { timeZoneError: `"${zone}" is not an IANA time zone; Pulse uses ${systemTimeZone()}` } : {}),
         sharedPins: { ...config.sharedWith },
         skillRuleWarnings,
@@ -1165,7 +1204,7 @@ export default async function plugin(bb: BbPluginApi) {
         await kv.set(PULSE_SETTINGS_KEY, next);
         pulseSettings = next;
         const prev = config;
-        config = readConfig(nativeValues, pulseSettings);
+        config = readConfig(pulseSettings);
         configChanged(prev);
         await pinClears;
         return settingsState();

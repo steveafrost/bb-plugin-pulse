@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import plugin from "../server.ts";
+import { plugin } from "./fake-bb.ts";
 import { DEFAULT_MODEL, KNOWN_MODELS } from "../lib/jev-contract.ts";
 import { fakeBb } from "./fake-bb.ts";
 
