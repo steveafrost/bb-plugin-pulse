@@ -66,10 +66,10 @@ test("the sections describe themselves and their labels carry no rules in parent
   const byId = Object.fromEntries(app.settingsSections.map((s) => [s.id, s]));
   assert.equal(app.settingsSections[0]!.id, "general", "General is the first card");
   assert.equal(byId["general"]!.title, "General");
-  assert.equal(byId["general"]!.description, "Project and name used by capture runs and agent threads.");
-  assert.equal(byId["capture-runs"]!.description, "Model, permissions, and schedules for automated runs.");
-  assert.equal(byId["sources-and-prompts"]!.description, "How agents reach Slack, Gmail, and Calendar, plus custom run instructions.");
-  assert.equal(byId["advanced"]!.description, "Sidebar placement, agent skill rules, storage path, and pinned run threads.");
+  assert.equal(byId["general"]!.description, undefined);
+  assert.equal(byId["capture-runs"]!.description, "Choose when Pulse checks for updates. Times use the server’s time zone.");
+  assert.equal(byId["sources-and-prompts"]!.description, "Tell agents how to read Slack, Gmail, and Calendar.");
+  assert.equal(byId["advanced"]!.description, "Sidebar, skills, storage, and pinned threads.");
   for (const id of ["general", "capture-runs", "sources-and-prompts", "advanced"] as const) {
     const { slot } = mount(id);
     try {
@@ -101,11 +101,11 @@ test("General shows the project dropdown from bb's project list and the first na
     assert.equal(select.tagName, "SELECT");
     assert.equal(select.value, "proj_1");
     assert.deepEqual([...select.options].map((o) => [o.value, o.textContent]), [["proj_1", "Pulse work"], ["proj_2", "Side project"], ["proj_personal", "Personal"]]);
-    assert.ok(slot.getByText("Where Pulse creates capture run and agent threads. Required."));
+    assert.ok(slot.getByText("Required for capture runs and agent threads."));
     const name = slot.getByLabelText("First name") as HTMLInputElement;
     assert.equal(name.value, "Steve");
     assert.equal(name.placeholder, "Sam");
-    assert.ok(slot.getByText('Used in prompts (for example, "what needs Sam"). Leave blank for "the user".'));
+    assert.ok(slot.getByText('Optional. Prompts use "the user" if blank.'));
     assert.equal(slot.container.querySelectorAll(".pulse-settings").length, 1, "one card, the same class as every other section");
     assert.equal(slot.queryByRole("status"), null);
     assertNoCronControls(slot);
@@ -134,12 +134,12 @@ test("with no project saved the dropdown starts on a placeholder and says a proj
     const select = () => slot.getByLabelText("Project") as HTMLSelectElement;
     assert.equal(select().value, "");
     assert.equal(select().options[0]!.textContent, "Choose a project…");
-    assert.match(slot.getByRole("status").textContent ?? "", /Choose a project\. Capture runs and agent threads cannot start without one\./);
+    assert.match(slot.getByRole("status").textContent ?? "", /Choose a project, then reload Pulse/);
     fireEvent.change(select(), { target: { value: "proj_personal" } });
     await flush();
     assert.deepEqual(patches, [{ project: "proj_personal" }]);
     assert.equal([...select().options].some((o) => o.value === ""), false, "the placeholder goes once a project is chosen");
-    assert.equal(slot.queryByRole("status"), null);
+    assert.match(text(slot), /Project saved. Reload Pulse/);
   } finally {
     slot.lifecycle.unmount();
   }
@@ -158,13 +158,14 @@ test("a saved project bb does not list stays selected and is never overwritten",
     await flush();
     assert.deepEqual(patches, []);
 
-    // bb could not list projects at all: the saved id is the only option, with no warning.
+    // bb could not list projects at all: the saved id stays selected while the list is unavailable.
     server.current = { ...server.current, projects: [] };
     await slot.behavior.emitRealtime("pulse-changed", {});
     await flush();
     assert.deepEqual([...select().options].map((o) => o.value), ["proj_gone"]);
     assert.equal(select().value, "proj_gone");
-    assert.equal(slot.queryByRole("status"), null);
+    assert.match(text(slot), /Project list unavailable/);
+    assert.equal(select().disabled, true);
     assert.deepEqual(patches, []);
   } finally {
     slot.lifecycle.unmount();
@@ -215,13 +216,13 @@ test("Capture runs shows the model, permission mode, three runs and the time zon
     assert.ok(slot.getByRole("button", { name: "Use thread default" }));
     const select = slot.getByLabelText("Permission mode") as HTMLSelectElement;
     assert.deepEqual([...select.options].map((o) => o.textContent), ["Thread default", "Accept edits", "Auto", "Full"]);
-    assert.ok(slot.getByText("Capture runs call the Pulse CLI from a shell and need command permission."));
+    assert.ok(slot.getByText("Agents need permission to run the Pulse CLI."));
     for (const name of ["Hourly run", "Daily run", "Weekly run"]) {
       assert.equal(slot.getByRole("switch", { name }).getAttribute("aria-checked"), "true");
     }
-    assert.ok(slot.getByText("Every 2 hours from 8 AM to 6 PM on weekdays (server time). Skips a slot within 45 minutes of a Daily or Weekly run."));
-    assert.ok(slot.getByText("Weekdays at 4:30 PM (server time)."));
-    assert.ok(slot.getByText("Fridays at 3:00 PM (server time)."));
+    assert.ok(slot.getByText("Weekdays, 8 AM–6 PM, every 2 hours. Skips runs within 45 minutes of Daily or Weekly."));
+    assert.ok(slot.getByText("Weekdays at 4:30 PM."));
+    assert.ok(slot.getByText("Fridays at 3 PM."));
     // Model, permission mode, three runs, time zone: six rows and nothing folded under a run.
     assert.equal(slot.container.querySelectorAll(".pulse-settings__row").length, 6);
     assert.deepEqual([...slot.container.querySelectorAll("input.pulse-settings__input")].map((el) => el.id), [zoneId(slot)], "the time zone is the only Pulse text field");
@@ -230,7 +231,7 @@ test("Capture runs shows the model, permission mode, three runs and the time zon
     assert.equal(zone.value, "");
     assert.equal(zone.placeholder, "America/Toronto");
     assert.equal(slot.queryByRole("button", { name: "Use server time" }), null);
-    assert.doesNotMatch(text(slot), /take effect after reloading/);
+    assert.doesNotMatch(text(slot), /Reload Pulse to apply/);
   } finally {
     slot.lifecycle.unmount();
   }
@@ -249,36 +250,36 @@ test("the permission mode saves as soon as it changes", async () => {
   }
 });
 
-test("each run is one switch: off shows Off, on shows the built-in schedule, and both save a boolean", async () => {
+test("each run is one switch: both states show the built-in schedule, and both save a boolean", async () => {
   const { slot, patches } = mount("capture-runs", { state: { weeklyEnabled: false } });
   try {
     await flush();
     const run = (name: string) => slot.getByRole("switch", { name });
     const describedBy = (name: string) => slot.container.ownerDocument.getElementById(run(name).getAttribute("aria-describedby")!)!.textContent;
     assert.equal(run("Weekly run").getAttribute("aria-checked"), "false");
-    assert.equal(describedBy("Weekly run"), "Off");
-    assert.equal(describedBy("Daily run"), "Weekdays at 4:30 PM (server time).");
+    assert.equal(describedBy("Weekly run"), "Off · Fridays at 3 PM.");
+    assert.equal(describedBy("Daily run"), "Weekdays at 4:30 PM.");
 
     fireEvent.click(run("Daily run"));
     await flush();
     assert.deepEqual(patches, [{ dailyEnabled: false }]);
     assert.equal(run("Daily run").getAttribute("aria-checked"), "false");
-    assert.equal(describedBy("Daily run"), "Off");
+    assert.equal(describedBy("Daily run"), "Off · Weekdays at 4:30 PM.");
 
     fireEvent.click(run("Daily run"));
     await flush();
     assert.deepEqual(patches.at(-1), { dailyEnabled: true });
-    assert.equal(describedBy("Daily run"), "Weekdays at 4:30 PM (server time).");
+    assert.equal(describedBy("Daily run"), "Weekdays at 4:30 PM.");
 
     fireEvent.click(run("Weekly run"));
     await flush();
     assert.deepEqual(patches.at(-1), { weeklyEnabled: true });
-    assert.equal(describedBy("Weekly run"), "Fridays at 3:00 PM (server time).");
+    assert.equal(describedBy("Weekly run"), "Fridays at 3 PM.");
 
     fireEvent.click(run("Hourly run"));
     await flush();
     assert.deepEqual(patches.at(-1), { hourlyEnabled: false });
-    assert.equal(describedBy("Hourly run"), "Off");
+    assert.match(describedBy("Hourly run")!, /^Off · Weekdays/);
 
     for (const patch of patches) for (const value of Object.values(patch)) assert.equal(typeof value, "boolean");
     assertNoCronControls(slot);
@@ -355,10 +356,10 @@ test("the reload notice shows only when a saved schedule differs from the loaded
   });
   try {
     await flush();
-    assert.doesNotMatch(text(slot), /Schedule changes take effect after reloading Pulse\./);
+    assert.doesNotMatch(text(slot), /Reload Pulse to apply the new schedule\./);
     fireEvent.click(slot.getByRole("switch", { name: "Weekly run" }));
     await flush();
-    assert.ok(slot.getByText("Schedule changes take effect after reloading Pulse."));
+    assert.ok(slot.getByText("Reload Pulse to apply the new schedule."));
   } finally {
     slot.lifecycle.unmount();
   }
@@ -379,7 +380,7 @@ test("a failed save says so and leaves the confirmed values on screen", async ()
 
 // ---- Sources and prompts ----
 
-test("Source access is always visible; Save appears when dirty and Reset default when customized", async () => {
+test("Source access is always visible; Save appears when dirty and Restore default when customized", async () => {
   const { slot, patches, type } = mount("sources-and-prompts");
   try {
     await flush();
@@ -387,7 +388,7 @@ test("Source access is always visible; Save appears when dirty and Reset default
     assert.equal(area().value, DEFAULT_SOURCES);
     assert.equal(area().rows, 3);
     assert.equal(slot.queryByRole("button", { name: "Save" }), null);
-    assert.equal(slot.queryByRole("button", { name: "Reset default" }), null);
+    assert.equal(slot.queryByRole("button", { name: "Restore default" }), null);
 
     type(area(), "Use the slack CLI.");
     await flush();
@@ -400,11 +401,14 @@ test("Source access is always visible; Save appears when dirty and Reset default
     assert.deepEqual(patches, [{ sources: "Use the slack CLI." }]);
     assert.equal(slot.queryByRole("button", { name: "Save" }), null);
 
-    fireEvent.click(slot.getByRole("button", { name: "Reset default" }));
+    fireEvent.click(slot.getByRole("button", { name: "Restore default" }));
+    await flush();
+    assert.equal(patches.length, 1, "restoring is a preview until Save");
+    fireEvent.click(slot.getByRole("button", { name: "Save" }));
     await flush();
     assert.deepEqual(patches.at(-1), { sources: DEFAULT_SOURCES });
     assert.equal(area().value, DEFAULT_SOURCES);
-    assert.equal(slot.queryByRole("button", { name: "Reset default" }), null);
+    assert.equal(slot.queryByRole("button", { name: "Restore default" }), null);
   } finally {
     slot.lifecycle.unmount();
   }
@@ -437,19 +441,21 @@ test("House rules stay folded until Edit, then save, count their lines and clear
     await flush();
     const area = () => slot.getByLabelText("House rules text") as HTMLTextAreaElement;
     assert.equal(area().rows, 4);
-    assert.equal(area().placeholder, "Appended to every capture run prompt (for example, channels to ignore or a writing-style skill).");
-    assert.equal(slot.getByRole("button", { name: "Done" }).getAttribute("aria-expanded"), "true");
+    assert.equal(area().placeholder, "For example: Ignore #random. Keep summaries short.");
+    assert.equal(slot.getByRole("button", { name: "Hide" }).getAttribute("aria-expanded"), "true");
     assert.equal(slot.queryByRole("button", { name: "Clear" }), null);
 
     type(area(), "Ignore #random.\n\nBe brief.");
     fireEvent.click(slot.getByRole("button", { name: "Save" }));
     await flush();
     assert.deepEqual(patches, [{ instructions: "Ignore #random.\n\nBe brief." }]);
+    fireEvent.click(slot.getByRole("button", { name: "Hide" }));
     assert.ok(slot.getByText("2 lines configured"));
+    fireEvent.click(slot.getByRole("button", { name: "Edit" }));
 
     // Folding keeps an unsaved edit, and says there is one.
     type(area(), "Ignore #random.");
-    fireEvent.click(slot.getByRole("button", { name: "Done" }));
+    fireEvent.click(slot.getByRole("button", { name: "Hide" }));
     await flush();
     assert.equal(slot.queryByLabelText("House rules text"), null);
     assert.ok(slot.getByText("Unsaved changes"));
@@ -458,12 +464,16 @@ test("House rules stay folded until Edit, then save, count their lines and clear
     assert.equal(area().value, "Ignore #random.");
     fireEvent.click(slot.getByRole("button", { name: "Save" }));
     await flush();
+    fireEvent.click(slot.getByRole("button", { name: "Hide" }));
     assert.ok(slot.getByText("1 line configured"));
+    fireEvent.click(slot.getByRole("button", { name: "Edit" }));
 
     fireEvent.click(slot.getByRole("button", { name: "Clear" }));
     await flush();
+    assert.equal(patches.length, 2, "clearing is reversible until Save");
+    fireEvent.click(slot.getByRole("button", { name: "Save" }));
+    await flush();
     assert.deepEqual(patches.at(-1), { instructions: "" });
-    assert.ok(slot.getByText("No custom rules"));
     assert.equal(area().value, "");
   } finally {
     slot.lifecycle.unmount();
@@ -626,4 +636,144 @@ test("a load failure shows a status, and a later refresh recovers", async () => 
   } finally {
     slot.lifecycle.unmount();
   }
+});
+
+test("an empty project list can be retried without changing any saved value", async () => {
+  const { slot, server, patches } = mount("general", { state: { project: "", projectId: "", projects: [] } });
+  try {
+    await flush();
+    const project = slot.getByLabelText("Project") as HTMLSelectElement;
+    assert.ok(project.required && project.disabled);
+    assert.match(text(slot), /No projects found/);
+    server.current.projects = START.projects;
+    fireEvent.click(slot.getByRole("button", { name: "Refresh projects" }));
+    await flush();
+    assert.equal(project.disabled, false);
+    assert.equal(project.value, "");
+    assert.equal(project.options.length, START.projects.length + 1);
+    assert.deepEqual(patches, []);
+  } finally { slot.lifecycle.unmount(); }
+});
+
+test("all off explains manual runs and keeps only the three schedule switches before the picker", async () => {
+  const { slot } = mount("capture-runs", { state: { hourlyEnabled: false, dailyEnabled: false, weeklyEnabled: false } });
+  try {
+    await flush();
+    assert.match(text(slot), /Automatic runs are off.*Run now/);
+    const switches = slot.getAllByRole("switch");
+    assert.equal(switches.length, 3);
+    for (const toggle of switches) {
+      assert.equal(toggle.tagName, "BUTTON");
+      assert.equal(toggle.tabIndex, 0);
+      assert.equal(toggle.getAttribute("aria-checked"), "false");
+      assert.ok(toggle.compareDocumentPosition(slot.getByTestId("bb-provider-model-picker")) & Node.DOCUMENT_POSITION_FOLLOWING);
+    }
+    fireEvent.click(switches[0]!);
+    await flush();
+    assert.doesNotMatch(text(slot), /Automatic runs are off/);
+    assertNoCronControls(slot);
+  } finally { slot.lifecycle.unmount(); }
+});
+
+test("a saved invalid time zone is associated with its field and Escape restores that warning", async () => {
+  const { slot, type, patches } = mount("capture-runs", { state: {
+    timeZone: "Mars/Olympus", validation: { ...START.validation, timeZoneError: "Unknown zone; using UTC" },
+  } });
+  try {
+    await flush();
+    const zone = slot.getByLabelText("Time zone");
+    assert.equal(zone.getAttribute("aria-invalid"), "true");
+    assert.ok(zone.getAttribute("aria-describedby")!.split(" ").includes(slot.getByRole("alert").id));
+    type(zone, "UTC");
+    assert.equal(slot.queryByRole("alert"), null);
+    fireEvent.keyDown(zone, { key: "Enter", isComposing: true });
+    fireEvent.keyDown(zone, { key: "Escape" });
+    await flush();
+    assert.equal(slot.getByRole("alert").textContent, "Unknown zone; using UTC");
+    assert.deepEqual(patches, []);
+  } finally { slot.lifecycle.unmount(); }
+});
+
+test("Restore default focuses the preview; Escape cancels without writing", async () => {
+  const { slot, patches } = mount("sources-and-prompts", { state: { sources: "Read Gmail only." } });
+  try {
+    await flush();
+    const area = slot.getByLabelText("Source access") as HTMLTextAreaElement;
+    fireEvent.click(slot.getByRole("button", { name: "Restore default" }));
+    assert.equal(document.activeElement, area);
+    assert.equal(area.value, DEFAULT_SOURCES);
+    assert.equal(fireEvent.keyDown(area, { key: "Escape" }), false);
+    assert.equal(area.value, "Read Gmail only.");
+    assert.deepEqual(patches, []);
+  } finally { slot.lifecycle.unmount(); }
+});
+
+test("closing Advanced preserves the draft and keeps the reload reminder visible", async () => {
+  const { slot, type, patches } = mount("advanced", { state: { reloadNeeded: { schedules: false, storeDir: true } } });
+  try {
+    await flush();
+    const toggle = slot.getByRole("button", { name: /Show advanced/ });
+    fireEvent.click(toggle);
+    assert.ok(document.getElementById(toggle.getAttribute("aria-controls")!));
+    type(slot.getByLabelText("Agent thread skills"), "triage | sort | *");
+    fireEvent.click(toggle);
+    assert.ok(slot.getByText("Unsaved skill rules"));
+    assert.match(text(slot), /Reload Pulse to use the new store directory/);
+    fireEvent.click(toggle);
+    assert.equal((slot.getByLabelText("Agent thread skills") as HTMLTextAreaElement).value, "triage | sort | *");
+    assert.deepEqual(patches, []);
+  } finally { slot.lifecycle.unmount(); }
+});
+
+test("typing during a slow save survives the reply in both field types", async () => {
+  for (const id of ["general", "sources-and-prompts"] as const) {
+    const gate = Promise.withResolvers<void>();
+    const { slot, type, patches } = mount(id, { set: async (patch, current) => {
+      await gate.promise;
+      return { ...current, ...patch };
+    } });
+    try {
+      await flush();
+      const field = slot.getByLabelText(id === "general" ? "First name" : "Source access") as HTMLInputElement;
+      type(field, "First");
+      if (id === "general") fireEvent.keyDown(field, { key: "Enter" });
+      else fireEvent.click(slot.getByRole("button", { name: "Save" }));
+      await flush();
+      assert.ok(slot.container.querySelector('[aria-busy="true"]'));
+      if (id === "general") assert.ok((slot.getByLabelText("Project") as HTMLSelectElement).disabled);
+      else assert.ok((slot.getByRole("button", { name: "Save" }) as HTMLButtonElement).disabled);
+      type(field, "Second");
+      gate.resolve();
+      await flush();
+      assert.equal(field.value, "Second");
+      fireEvent.keyDown(field, { key: "Escape" });
+      assert.equal(field.value, "First");
+      assert.equal(patches.length, 1);
+    } finally { gate.resolve(); slot.lifecycle.unmount(); }
+  }
+});
+
+test("a failed House rules clear keeps the draft and Escape restores the saved text", async () => {
+  const { slot, patches } = mount("sources-and-prompts", {
+    state: { instructions: "Keep this rule." },
+    set: () => { throw new Error("write failed"); },
+  });
+  try {
+    await flush();
+    const edit = slot.getByRole("button", { name: "Edit" });
+    assert.equal(document.getElementById(edit.getAttribute("aria-describedby")!)?.textContent, "House rules");
+    fireEvent.click(edit);
+    const area = slot.getByLabelText("House rules text") as HTMLTextAreaElement;
+    fireEvent.click(slot.getByRole("button", { name: "Clear" }));
+    assert.equal(area.value, "");
+    assert.equal(document.activeElement, area);
+    fireEvent.click(slot.getByRole("button", { name: "Save" }));
+    await flush();
+    assert.match(slot.getByRole("alert").textContent ?? "", /write failed/);
+    assert.equal(area.value, "");
+    assert.ok(slot.getByText("Unsaved changes"));
+    fireEvent.keyDown(area, { key: "Escape" });
+    assert.equal(area.value, "Keep this rule.");
+    assert.deepEqual(patches, [{ instructions: "" }]);
+  } finally { slot.lifecycle.unmount(); }
 });

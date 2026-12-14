@@ -20,7 +20,6 @@ import { useRealtime, useRpc } from "@get-bb/plugin-sdk/app";
 import type { TaskConfig, TaskSettingsState, taskSettingsContract } from "../lib/task-settings";
 // The card, rows, switch and buttons are the shared settings look (pulse-settings.css).
 import "../pulse-settings.css";
-import "../task-settings.css";
 
 /** Refresh registry metadata while this section remains open. */
 const REFRESH_MS = 30_000;
@@ -146,7 +145,7 @@ export function TaskIntegrationSettings() {
 
       {state && !state.tasksPluginEnabled ? (
         <p className="pulse-settings__guide task-settings__guide">
-          Install and enable Tasks to use Task integration. The controls appear when Tasks is installed and enabled.
+          Install and enable Tasks to link tasks to Pulse items.
         </p>
       ) : null}
 
@@ -160,7 +159,7 @@ export function TaskIntegrationSettings() {
         <>
           <SwitchRow
             label="Enable Task integration"
-            description="Work with Tasks from Pulse items. Turning it off keeps existing task links and the options below exactly as they are."
+            description="Link tasks to Pulse items. Turning this off keeps your links and preferences."
             checked={state.enabled}
             disabled={saving}
             onChange={() => { void save({ enabled: !state.enabled }); }}
@@ -169,14 +168,14 @@ export function TaskIntegrationSettings() {
             <>
               <SwitchRow
                 label="Use AI for task recommendations"
-                description="When you open Quick actions, send redacted item text and task summaries to the Jev plugin."
+                description="Opening Quick actions sends redacted item text and task summaries to Jev."
                 checked={state.taskAiRecommendations}
                 disabled={saving}
                 onChange={() => { void save({ taskAiRecommendations: !state.taskAiRecommendations }); }}
               />
               <SwitchRow
                 label="Close Pulse items when all linked tasks are done"
-                description="Checks about every two minutes after the last check. Reopened items stay open until a linked task becomes incomplete and is done again."
+                description="Checks about every 2 minutes. Reopened items stay open until a linked task is reopened and completed again."
                 checked={state.closeOnTasksDone}
                 disabled={saving}
                 onChange={() => { void save({ closeOnTasksDone: !state.closeOnTasksDone }); }}

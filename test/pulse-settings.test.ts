@@ -463,3 +463,29 @@ test("the model RPCs are untouched by the settings row", async () => {
   assert.deepEqual(await f.rpc.pulse_model_get!(null), picked);
   assert.equal("model" in (f.kv.get(KEY) as object), false);
 });
+
+test("0.1.33: save and reload every setting with no new migration or loss of hidden options", async () => {
+  const row = {
+    ...PULSE_SETTINGS_DEFAULTS, project: "proj_kept", userName: "Sam", section: "Inbox", storeDir: scratch(),
+    sources: "Read only Slack.", instructions: "  First\n  Second  ", skillRules: "triage | sort | *",
+    permissionMode: "auto", timeZone: "Europe/Paris", dailyEnabled: false,
+    hourlyThread: "thr_h", dailyThread: "thr_d", weeklyThread: "thr_w",
+  };
+  const model = { providerId: "provider", model: "custom", reasoningLevel: "high" };
+  const tasks = { enabled: true, taskAiRecommendations: true, closeOnTasksDone: true };
+  const first = await load({ kv: { ...ALL_FLAGS, [KEY]: row, captureModel: model, taskIntegration: tasks } });
+  assert.deepEqual(rowOf(first), row);
+  const patch = { weeklyEnabled: false, storeDir: scratch(), userName: "Alex" };
+  const changed = await first.rpc.pulse_settings_set!(patch);
+  assert.deepEqual(changed.reloadNeeded, { schedules: true, storeDir: true });
+  await first.rpc.pulse_task_settings_update!({ enabled: false });
+  const next = await load({ kv: Object.fromEntries(first.kv), settings: { project: "stale", userName: "stale" } });
+  assert.equal(next.descriptors.length, 0);
+  assert.deepEqual(rowOf(next), { ...row, ...patch });
+  const state = await next.rpc.pulse_settings_get!(null);
+  assert.deepEqual(state.reloadNeeded, { schedules: false, storeDir: false });
+  assert.equal(state.loadedHome, patch.storeDir);
+  assert.deepEqual(Object.keys(next.schedules), ["run-hourly"]);
+  assert.deepEqual(await next.rpc.pulse_model_get!(null), model);
+  assert.deepEqual(next.kv.get("taskIntegration"), { ...tasks, enabled: false });
+});

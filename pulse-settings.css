@@ -4,6 +4,8 @@
    (components/task-settings.tsx) uses the same classes. */
 
 .pulse-settings {
+  container: pulse-settings / inline-size;
+  overflow-wrap: anywhere;
   display: flex;
   flex-direction: column;
   overflow: hidden;
@@ -44,7 +46,9 @@ label.pulse-settings__label { cursor: pointer; }
 .pulse-settings__body:empty { display: none; }
 .pulse-settings__field { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
 .pulse-settings__inline { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0; }
-.pulse-settings__inline > .pulse-settings__input { flex: 1 1 180px; width: auto; }
+.pulse-settings__model { min-width: 0; max-width: 100%; }
+.pulse-settings__control .pulse-settings__inline { width: 220px; max-width: 100%; justify-content: flex-end; }
+.pulse-settings__inline > .pulse-settings__field-error { order: 1; flex-basis: 100%; }
 .pulse-settings__control .pulse-settings__input { width: 220px; max-width: 100%; }
 .pulse-settings__sublabel { color: var(--muted-foreground); font-size: var(--text-xs, 0.75rem); }
 .pulse-settings__sr {
@@ -105,7 +109,7 @@ label.pulse-settings__label { cursor: pointer; }
   line-height: 1.4;
 }
 .pulse-settings__input::placeholder { color: var(--muted-foreground); opacity: 0.8; }
-/* No ligatures: a cron's `*` and `-` must read as the characters they are. */
+/* Keep patterns and thread IDs literal. */
 .pulse-settings__input--mono {
   padding-block: 6px;
   font-family: var(--font-mono, ui-monospace, monospace);
@@ -140,6 +144,7 @@ label.pulse-settings__label { cursor: pointer; }
 .pulse-settings__btn:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
 
 /* Switch */
+.pulse-settings__head:has(.pulse-settings__switch) { flex-wrap: nowrap; }
 .pulse-settings__switch {
   flex: none;
   position: relative;
@@ -148,7 +153,7 @@ label.pulse-settings__label { cursor: pointer; }
   padding: 0;
   border: 1px solid var(--border);
   border-radius: 999px;
-  background: var(--muted);
+  background: color-mix(in oklab, var(--muted-foreground) 52%, var(--canvas, var(--background)));
   cursor: pointer;
   transition: background 120ms ease, border-color 120ms ease;
 }
@@ -203,7 +208,14 @@ label.pulse-settings__label { cursor: pointer; }
 .pulse-settings__pins { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
 .pulse-settings__pin { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
 
-@media (max-width: 560px) {
+/* The settings pane can be narrow even in a wide desktop window. */
+@container pulse-settings (max-width: 560px) {
+  .pulse-settings__head:has(.pulse-settings__input, .pulse-settings__model) {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .pulse-settings__head:has(.pulse-settings__input, .pulse-settings__model) .pulse-settings__text { flex-basis: auto; }
+  .pulse-settings__control .pulse-settings__inline { width: 100%; }
   .pulse-settings__pins { grid-template-columns: minmax(0, 1fr); }
   .pulse-settings__control .pulse-settings__input { width: 100%; }
 }

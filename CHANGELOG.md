@@ -2,6 +2,15 @@
 
 Notable changes to Pulse, newest first. Source releases are tagged `vX.Y.Z`.
 
+## 0.1.34
+
+### Changed
+
+- **Capture runs** places the Hourly, Daily and Weekly run switches first, keeps each schedule visible when off (`Off · …`), shows a note when all automatic runs are off, and clarifies that **Time zone** applies to prompt dates while schedules use server time.
+- **General** adds a **Refresh projects** action when bb's project list is unavailable and guides first-time setup to reload Pulse after picking a project.
+- **Sources and prompts** and **Advanced** protect unsaved drafts: **Restore default** and **Clear** stage a preview draft until **Save**, slow saves no longer wipe typing made after submission, Escape cancels multiline drafts (respecting IME composition), and folding **Advanced** preserves unsaved skill rules and reload notices.
+- Settings cards adapt to pane width with CSS container queries (`@container`), improve off-state switch contrast, tighten section descriptions and accessibility attributes, and drop the unused `task-settings.css` stylesheet.
+
 ## 0.1.33
 
 ### Changed

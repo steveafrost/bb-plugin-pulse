@@ -1,6 +1,0 @@
-/* Task integration settings. The card, rows, switch and buttons come from pulse-settings.css,
-   which every Pulse settings section shares; only what differs for this section lives here.
-   BB theme variables only. */
-
-.task-settings__row .pulse-settings__head { align-items: flex-start; flex-wrap: nowrap; }
-.task-settings__switch { margin-top: 1px; }
