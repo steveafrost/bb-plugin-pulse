@@ -1591,11 +1591,11 @@ const AlertIcon = svgIcon(["m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21
 
 export default definePluginApp((app) => {
   // Settings: five sections, General first. Pulse declares no native field, so bb draws no card of its own.
-  app.slots.settingsSection({ id: "general", title: "General", description: "Project and name used by capture runs and agent threads.", component: GeneralSettings });
-  app.slots.settingsSection({ id: "capture-runs", title: "Capture runs", description: "Model, permissions, and schedules for automated runs.", component: CaptureRunsSettings });
-  app.slots.settingsSection({ id: "sources-and-prompts", title: "Sources and prompts", description: "How agents reach Slack, Gmail, and Calendar, plus custom run instructions.", component: SourcesAndPromptsSettings });
+  app.slots.settingsSection({ id: "general", title: "General", component: GeneralSettings });
+  app.slots.settingsSection({ id: "capture-runs", title: "Capture runs", description: "Choose when Pulse checks for updates. Times use the server’s time zone.", component: CaptureRunsSettings });
+  app.slots.settingsSection({ id: "sources-and-prompts", title: "Sources and prompts", description: "Tell agents how to read Slack, Gmail, and Calendar.", component: SourcesAndPromptsSettings });
   app.slots.settingsSection({ id: "task-integration", title: "Task integration", component: TaskIntegrationSettings });
-  app.slots.settingsSection({ id: "advanced", title: "Advanced", description: "Sidebar placement, agent skill rules, storage path, and pinned run threads.", component: AdvancedSettings });
+  app.slots.settingsSection({ id: "advanced", title: "Advanced", description: "Sidebar, skills, storage, and pinned threads.", component: AdvancedSettings });
   app.experimental_icons.register({ name: "pulse-sparkles", component: SparklesIcon });
   app.experimental_icons.register({ name: "pulse-alert", component: AlertIcon });
   app.experimental_icons.register({ name: "pulse-bot", component: BotIcon });

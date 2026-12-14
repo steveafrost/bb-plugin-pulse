@@ -101,7 +101,7 @@ function usePulseSettings() {
     return result;
   }, [rpc]);
 
-  return { state, loadError, saveError, saving, save };
+  return { state, loadError, saveError, saving, save, load };
 }
 
 /**
@@ -115,6 +115,8 @@ function useDraft(saved: string) {
     dirty: draft !== null && draft !== saved,
     set: (next: string) => setDraft(next),
     reset: () => setDraft(null),
+    // A slow save must not erase typing that happened after submission.
+    clearIfUnchanged: () => setDraft((current) => current === draft ? null : current),
   };
 }
 type Draft = ReturnType<typeof useDraft>;
@@ -147,6 +149,7 @@ type RowProps = {
   /** The id of the control this row labels. Without one the label is plain text. */
   htmlFor?: string;
   descriptionId?: string;
+  labelId?: string;
   /** The control on the right of the label. */
   control?: ReactNode;
   /** Content under the label line: a wide field, or what a switch or disclosure reveals. */
@@ -155,12 +158,12 @@ type RowProps = {
 };
 
 /** A native-looking settings row: label and description on the left, the control on the right. */
-function Row({ label, description, htmlFor, descriptionId, control, children, sub }: RowProps) {
+function Row({ label, labelId, description, htmlFor, descriptionId, control, children, sub }: RowProps) {
   return (
     <div className={cx("pulse-settings__row", sub && "pulse-settings__row--sub")}>
       <div className="pulse-settings__head">
         <div className="pulse-settings__text">
-          {htmlFor ? <label className="pulse-settings__label" htmlFor={htmlFor}>{label}</label> : <span className="pulse-settings__label">{label}</span>}
+          {htmlFor ? <label className="pulse-settings__label" htmlFor={htmlFor}>{label}</label> : <span id={labelId} className="pulse-settings__label">{label}</span>}
           {description ? <p className="pulse-settings__description" id={descriptionId}>{description}</p> : null}
         </div>
         {control ? <div className="pulse-settings__control">{control}</div> : null}
@@ -187,7 +190,7 @@ function Switch({ id, checked, disabled, describedBy, onChange }: { id: string; 
   );
 }
 
-function Button({ children, onClick, disabled, primary, ...rest }: { children: ReactNode; onClick: () => void; disabled?: boolean; primary?: boolean; "aria-expanded"?: boolean; "aria-controls"?: string }) {
+function Button({ children, onClick, disabled, primary, ...rest }: { children: ReactNode; onClick: () => void; disabled?: boolean; primary?: boolean; "aria-describedby"?: string; "aria-expanded"?: boolean; "aria-controls"?: string }) {
   return (
     <button type="button" className={cx("pulse-settings__btn", primary && "pulse-settings__btn--primary")} disabled={disabled} onClick={onClick} {...rest}>
       {children}
@@ -207,6 +210,7 @@ type LineFieldProps = {
   mono?: boolean;
   describedBy?: string;
   ariaLabel?: string;
+  savedError?: string;
   /** Why this text cannot be saved, or null. Checked while typing and again before saving. */
   validate?: (text: string) => string | null;
   onSave: (text: string) => Promise<boolean>;
@@ -216,15 +220,15 @@ type LineFieldProps = {
  * A one-line field that saves on blur or Enter. Invalid text is never saved and never dropped: it
  * stays in the field with the reason under it until the user fixes it or presses Escape.
  */
-function LineField({ id, draft, saved, placeholder, mono, describedBy, ariaLabel, validate, onSave }: LineFieldProps) {
+function LineField({ id, draft, saved, placeholder, mono, describedBy, ariaLabel, savedError, validate, onSave }: LineFieldProps) {
   const errorId = `${id}-error`;
-  const problem = draft.dirty && validate ? validate(draft.value.trim()) : null;
+  const problem = draft.dirty ? validate?.(draft.value.trim()) : savedError;
   const commit = async () => {
     if (!draft.dirty) { draft.reset(); return; }
     const text = draft.value.trim();
     if (text === saved) { draft.reset(); return; }
     if (validate?.(text)) return;
-    if (await onSave(text)) draft.reset();
+    if (await onSave(text)) draft.clearIfUnchanged();
   };
   return (
     <>
@@ -242,11 +246,12 @@ function LineField({ id, draft, saved, placeholder, mono, describedBy, ariaLabel
         onChange={(event) => draft.set(event.target.value)}
         onBlur={() => { void commit(); }}
         onKeyDown={(event) => {
+          if (event.nativeEvent.isComposing) return;
           if (event.key === "Enter") { event.preventDefault(); void commit(); }
           if (event.key === "Escape" && draft.dirty) { event.preventDefault(); draft.reset(); }
         }}
       />
-      {problem ? <p className="pulse-settings__field-error" id={errorId} role="alert">Not saved: {problem}</p> : null}
+      {problem ? <p className="pulse-settings__field-error" id={errorId} role="alert">{draft.dirty ? "Not saved: " : ""}{problem}</p> : null}
     </>
   );
 }
@@ -260,15 +265,27 @@ type AreaFieldProps = {
   describedBy?: string;
   disabled?: boolean;
   onSave: (text: string) => Promise<boolean>;
-  /** Buttons after Save and Cancel, for example Reset default or Clear. */
-  actions?: ReactNode;
+  /** Preview a replacement as a draft; nothing is written until Save. */
+  replacement?: { label: string; value: string };
 };
 
 /** A multiline field with an explicit Save: a blur must not send half a prompt. */
-function AreaField({ id, draft, rows, placeholder, mono, describedBy, disabled, onSave, actions }: AreaFieldProps) {
+function AreaField({ id, draft, rows, placeholder, mono, describedBy, disabled, onSave, replacement }: AreaFieldProps) {
+  const area = useRef<HTMLTextAreaElement>(null);
+  const submit = async () => {
+    area.current?.focus();
+    if (await onSave(draft.value)) draft.clearIfUnchanged();
+  };
   return (
     <>
       <textarea
+        ref={area}
+        onKeyDown={(event) => {
+          if (event.key === "Escape" && draft.dirty && !event.nativeEvent.isComposing) {
+            event.preventDefault();
+            draft.reset();
+          }
+        }}
         id={id}
         className={cx("pulse-settings__input", "pulse-settings__input--area", mono && "pulse-settings__input--mono")}
         rows={rows}
@@ -278,16 +295,20 @@ function AreaField({ id, draft, rows, placeholder, mono, describedBy, disabled, 
         aria-describedby={describedBy}
         onChange={(event) => draft.set(event.target.value)}
       />
-      {draft.dirty || actions ? (
+      {draft.dirty || replacement ? (
         <div className="pulse-settings__actions">
           {draft.dirty ? (
             <>
               <span className="pulse-settings__hint">Unsaved changes</span>
-              <Button onClick={draft.reset} disabled={disabled}>Cancel</Button>
-              <Button primary disabled={disabled} onClick={() => { void onSave(draft.value).then((ok) => { if (ok) draft.reset(); }); }}>Save</Button>
+              <Button onClick={() => { draft.reset(); area.current?.focus(); }} disabled={disabled}>Cancel</Button>
+              <Button primary disabled={disabled} onClick={() => { void submit(); }}>Save</Button>
             </>
+          ) : replacement ? (
+            <Button disabled={disabled} onClick={() => {
+              draft.set(replacement.value);
+              area.current?.focus();
+            }}>{replacement.label}</Button>
           ) : null}
-          {actions}
         </div>
       ) : null}
     </>
@@ -298,9 +319,11 @@ function AreaField({ id, draft, rows, placeholder, mono, describedBy, disabled, 
 // General
 // ---------------------------------------------------------------------------
 
-function GeneralBody({ state, save, saving }: { state: PulseSettingsState; save: Save; saving: boolean }) {
+function GeneralBody({ state, save, saving, load }: { load: () => Promise<void>; state: PulseSettingsState; save: Save; saving: boolean }) {
   const id = useId();
   const name = useDraft(state.userName);
+  const [needsSetup] = useState(!state.project);
+  const [refreshing, setRefreshing] = useState(false);
   const known = state.projects.some((project) => project.id === state.project);
   return (
     <>
@@ -308,24 +331,34 @@ function GeneralBody({ state, save, saving }: { state: PulseSettingsState; save:
         label="Project"
         htmlFor={`${id}-project`}
         descriptionId={`${id}-project-description`}
-        description="Where Pulse creates capture run and agent threads. Required."
+        description="Required for capture runs and agent threads."
         control={
           <select
             id={`${id}-project`}
             className="pulse-settings__input pulse-settings__input--select"
             value={state.project}
-            disabled={saving}
+            required
+            disabled={saving || !state.projects.length}
             aria-describedby={`${id}-project-description`}
             onChange={(event) => { if (event.target.value !== state.project) void save({ project: event.target.value }); }}
           >
-            {state.project ? null : <option value="">Choose a project…</option>}
+            {state.project ? null : <option value="">{state.projects.length ? "Choose a project…" : "No projects available"}</option>}
             {/* A saved project bb did not list (or could not list) stays selectable, so it is never lost. */}
             {state.project && !known ? <option value={state.project}>{state.project}</option> : null}
             {state.projects.map((project) => <option key={project.id} value={project.id}>{project.name}</option>)}
           </select>
         }
       >
-        {state.project ? null : <Notice>Choose a project. Capture runs and agent threads cannot start without one.</Notice>}
+        {!state.projects.length ? (
+          <div className="pulse-settings__inline">
+            <span role="status">{state.project ? "Project list unavailable. Your selection is saved." : "No projects found. Create one in bb or try again."}</span>
+            <Button disabled={refreshing || saving} onClick={() => {
+              setRefreshing(true);
+              void load().finally(() => setRefreshing(false));
+            }}>{refreshing ? "Refreshing…" : "Refresh projects"}</Button>
+          </div>
+        ) : !state.project ? <Notice>Choose a project, then reload Pulse to finish setup.</Notice>
+          : needsSetup ? <Notice>Project saved. Reload Pulse to finish setup.</Notice> : null}
         {state.project && !known && state.projects.length ? (
           <Notice>bb does not list the saved project <code>{state.project}</code>. Pulse keeps it until you choose another.</Notice>
         ) : null}
@@ -334,7 +367,7 @@ function GeneralBody({ state, save, saving }: { state: PulseSettingsState; save:
         label="First name"
         htmlFor={`${id}-name`}
         descriptionId={`${id}-name-description`}
-        description={'Used in prompts (for example, "what needs Sam"). Leave blank for "the user".'}
+        description={'Optional. Prompts use "the user" if blank.'}
         control={
           <LineField id={`${id}-name`} draft={name} saved={state.userName} placeholder="Sam" describedBy={`${id}-name-description`} onSave={(text) => save({ userName: text })} />
         }
@@ -344,10 +377,10 @@ function GeneralBody({ state, save, saving }: { state: PulseSettingsState; save:
 }
 
 export function GeneralSettings() {
-  const { state, loadError, saveError, saving, save } = usePulseSettings();
+  const { state, loadError, saveError, saving, save, load } = usePulseSettings();
   return (
     <Card busy={saving}>
-      {state ? <GeneralBody state={state} save={save} saving={saving} /> : (
+      {state ? <GeneralBody load={load} state={state} save={save} saving={saving} /> : (
         <Status>{loadError ? `General settings could not be loaded: ${loadError}` : "Loading general settings…"}</Status>
       )}
       <Problems saveError={saveError} loadError={loadError} loaded={state !== null} />
@@ -431,14 +464,16 @@ function ModelRow() {
       control={
         <>
           {/* SDK 0.6.132 routes the picker by host or environment only, so it uses bb's primary machine. */}
-          <ProviderModelPicker
-            value={pickerValue}
-            disabled={saving}
-            align="end"
-            onChange={(next) => {
-              void save({ providerId: next.providerId, model: next.model, reasoningLevel: next.reasoningLevel ?? "" });
-            }}
-          />
+          <div className="pulse-settings__model">
+            <ProviderModelPicker
+              value={pickerValue}
+              disabled={saving}
+              align="end"
+              onChange={(next) => {
+                void save({ providerId: next.providerId, model: next.model, reasoningLevel: next.reasoningLevel ?? "" });
+              }}
+            />
+          </div>
           <Button disabled={saving || !isCustom} onClick={() => { void save(EMPTY_CAPTURE_MODEL); }}>Use thread default</Button>
         </>
       }
@@ -453,10 +488,10 @@ function ModelRow() {
 const RUNS: { run: RunName; key: "hourlyEnabled" | "dailyEnabled" | "weeklyEnabled"; label: string; schedule: string }[] = [
   {
     run: "hourly", key: "hourlyEnabled", label: "Hourly run",
-    schedule: "Every 2 hours from 8 AM to 6 PM on weekdays (server time). Skips a slot within 45 minutes of a Daily or Weekly run.",
+    schedule: "Weekdays, 8 AM–6 PM, every 2 hours. Skips runs within 45 minutes of Daily or Weekly.",
   },
-  { run: "daily", key: "dailyEnabled", label: "Daily run", schedule: "Weekdays at 4:30 PM (server time)." },
-  { run: "weekly", key: "weeklyEnabled", label: "Weekly run", schedule: "Fridays at 3:00 PM (server time)." },
+  { run: "daily", key: "dailyEnabled", label: "Daily run", schedule: "Weekdays at 4:30 PM." },
+  { run: "weekly", key: "weeklyEnabled", label: "Weekly run", schedule: "Fridays at 3 PM." },
 ];
 
 const PERMISSION_LABELS: Record<PulseSettings["permissionMode"], string> = {
@@ -484,7 +519,7 @@ function RunRow({ spec, state, save, saving }: { spec: (typeof RUNS)[number]; st
       label={spec.label}
       htmlFor={id}
       descriptionId={`${id}-description`}
-      description={on ? spec.schedule : "Off"}
+      description={on ? spec.schedule : `Off · ${spec.schedule}`}
       control={
         <Switch id={id} checked={on} disabled={saving} describedBy={`${id}-description`} onChange={() => { void save({ [spec.key]: !on }); }} />
       }
@@ -500,10 +535,12 @@ function CaptureRunsBody({ state, save, saving }: { state: PulseSettingsState; s
       <Row
         label="Permission mode"
         htmlFor={`${id}-permission`}
-        description="Capture runs call the Pulse CLI from a shell and need command permission."
+        descriptionId={`${id}-permission-description`}
+        description="Agents need permission to run the Pulse CLI."
         control={
           <select
             id={`${id}-permission`}
+            aria-describedby={`${id}-permission-description`}
             className="pulse-settings__input pulse-settings__input--select"
             value={state.permissionMode}
             disabled={saving}
@@ -515,12 +552,11 @@ function CaptureRunsBody({ state, save, saving }: { state: PulseSettingsState; s
           </select>
         }
       />
-      {RUNS.map((spec) => <RunRow key={spec.run} spec={spec} state={state} save={save} saving={saving} />)}
       <Row
         label="Time zone"
         htmlFor={`${id}-zone`}
         descriptionId={`${id}-zone-description`}
-        description="IANA time zone for run prompts. Leave blank to use server time."
+        description="Applies to prompt dates, not schedules. Blank uses server time."
         control={
           <div className="pulse-settings__inline">
             <LineField
@@ -529,16 +565,14 @@ function CaptureRunsBody({ state, save, saving }: { state: PulseSettingsState; s
               saved={state.timeZone}
               placeholder={state.systemTimeZone}
               describedBy={`${id}-zone-description`}
+              savedError={state.validation.timeZoneError}
               validate={timeZoneProblem}
               onSave={(text) => save({ timeZone: text })}
             />
             {state.timeZone ? <Button disabled={saving} onClick={() => { zone.reset(); void save({ timeZone: "" }); }}>Use server time</Button> : null}
           </div>
         }
-      >
-        {state.validation.timeZoneError && !zone.dirty ? <p className="pulse-settings__field-error" role="alert">{state.validation.timeZoneError}</p> : null}
-      </Row>
-      {state.reloadNeeded.schedules ? <Notice>Schedule changes take effect after reloading Pulse.</Notice> : null}
+      />
     </>
   );
 }
@@ -547,6 +581,15 @@ export function CaptureRunsSettings() {
   const { state, loadError, saveError, saving, save } = usePulseSettings();
   return (
     <Card busy={saving}>
+      {state ? (
+        <>
+          {RUNS.map((spec) => <RunRow key={spec.run} spec={spec} state={state} save={save} saving={saving} />)}
+          {!RUNS.some(({ key }) => state[key]) ? (
+            <Status>Automatic runs are off.{state.project ? " Use Run now on the Pulse board for a manual update." : ""}</Status>
+          ) : null}
+          {state.reloadNeeded.schedules ? <Notice>Reload Pulse to apply the new schedule.</Notice> : null}
+        </>
+      ) : null}
       <ModelRow />
       {state ? <CaptureRunsBody state={state} save={save} saving={saving} /> : (
         <Status>{loadError ? `Run settings could not be loaded: ${loadError}` : "Loading run settings…"}</Status>
@@ -578,7 +621,7 @@ function SourcesBody({ state, save, saving }: { state: PulseSettingsState; save:
         label="Source access"
         htmlFor={`${id}-sources`}
         descriptionId={`${id}-sources-description`}
-        description="Name the MCP servers, CLIs, or plugins agents should use."
+        description="List the tools to use. Blank restores the default instructions."
       >
         <AreaField
           id={`${id}-sources`}
@@ -587,28 +630,34 @@ function SourcesBody({ state, save, saving }: { state: PulseSettingsState; save:
           describedBy={`${id}-sources-description`}
           disabled={saving}
           onSave={(text) => save({ sources: text })}
-          actions={state.sources !== state.defaults.sources ? (
-            <Button disabled={saving} onClick={() => { sources.reset(); void save({ sources: state.defaults.sources }); }}>Reset default</Button>
-          ) : null}
+          replacement={state.sources !== state.defaults.sources ? { label: "Restore default", value: state.defaults.sources } : undefined}
         />
       </Row>
       <Row
         label="House rules"
-        description={rulesStatus}
-        control={<Button aria-expanded={open} aria-controls={`${id}-rules-panel`} onClick={() => setOpen(!open)}>{open ? "Done" : "Edit"}</Button>}
+        labelId={`${id}-rules-label`}
+        descriptionId={`${id}-rules-description`}
+        description={open ? "Added to every capture prompt." : rulesStatus}
+        control={
+          <Button
+            aria-describedby={`${id}-rules-label`}
+            aria-expanded={open}
+            aria-controls={open ? `${id}-rules-panel` : undefined}
+            onClick={() => setOpen(!open)}
+          >{open ? "Hide" : "Edit"}</Button>
+        }
       >
         {open ? (
           <div id={`${id}-rules-panel`} className="pulse-settings__field">
             <AreaField
               id={`${id}-rules`}
+              describedBy={`${id}-rules-description`}
               draft={rules}
               rows={4}
-              placeholder="Appended to every capture run prompt (for example, channels to ignore or a writing-style skill)."
+              placeholder="For example: Ignore #random. Keep summaries short."
               disabled={saving}
               onSave={(text) => save({ instructions: text })}
-              actions={state.instructions ? (
-                <Button disabled={saving} onClick={() => { rules.reset(); void save({ instructions: "" }); }}>Clear</Button>
-              ) : null}
+              replacement={state.instructions ? { label: "Clear", value: "" } : undefined}
             />
             <label className="pulse-settings__sr" htmlFor={`${id}-rules`}>House rules text</label>
           </div>
@@ -660,10 +709,9 @@ function PinField({ pin, id, state, save }: { pin: (typeof PINS)[number]; id: st
   );
 }
 
-function AdvancedBody({ state, save, saving }: { state: PulseSettingsState; save: Save; saving: boolean }) {
+function AdvancedBody({ state, save, saving, skills }: { skills: Draft; state: PulseSettingsState; save: Save; saving: boolean }) {
   const id = useId();
   const section = useDraft(state.section);
-  const skills = useDraft(state.skillRules);
   const store = useDraft(state.storeDir);
   const shared = PINS.filter((pin) => state.validation.sharedPins[pin.run]);
   return (
@@ -673,7 +721,7 @@ function AdvancedBody({ state, save, saving }: { state: PulseSettingsState; save
         label="Sidebar section"
         htmlFor={`${id}-section`}
         descriptionId={`${id}-section-description`}
-        description="Sidebar section for Pulse threads. Created if missing."
+        description="Pulse creates this section if needed. Leave blank for none."
         control={
           <LineField id={`${id}-section`} draft={section} saved={state.section} placeholder="None" describedBy={`${id}-section-description`} onSave={(text) => save({ section: text })} />
         }
@@ -706,7 +754,7 @@ function AdvancedBody({ state, save, saving }: { state: PulseSettingsState; save
         label="Store directory"
         htmlFor={`${id}-store`}
         descriptionId={`${id}-store-description`}
-        description="Directory for Pulse items and run logs. Reload Pulse after changing."
+        description="Stores items and run logs. Changes require a reload."
       >
         <LineField
           id={`${id}-store`}
@@ -724,7 +772,7 @@ function AdvancedBody({ state, save, saving }: { state: PulseSettingsState; save
       <Row
         sub
         label="Pinned run threads"
-        description="Optional existing thread IDs to reuse instead of Pulse's managed threads."
+        description="Enter thread IDs to reuse, or leave blank for Pulse to manage."
       >
         <div className="pulse-settings__pins">
           {PINS.map((pin) => <PinField key={pin.key} pin={pin} id={`${id}-${pin.key}`} state={state} save={save} />)}
@@ -743,6 +791,7 @@ export function AdvancedSettings() {
   const { state, loadError, saveError, saving, save } = usePulseSettings();
   const id = useId();
   const [open, setOpen] = useState(false);
+  const skills = useDraft(state?.skillRules ?? "");
   const custom = state ? advancedOverrides(state) : 0;
   return (
     <Card busy={saving}>
@@ -750,7 +799,7 @@ export function AdvancedSettings() {
         type="button"
         className="pulse-settings__disclosure"
         aria-expanded={open}
-        aria-controls={`${id}-panel`}
+        aria-controls={open ? `${id}-panel` : undefined}
         onClick={() => setOpen(!open)}
       >
         <svg className="pulse-settings__chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
@@ -761,9 +810,11 @@ export function AdvancedSettings() {
           <span className={cx("pulse-settings__pill", custom > 0 && "pulse-settings__pill--on")}>{custom > 0 ? `${custom} custom` : "Defaults"}</span>
         ) : null}
       </button>
+      {!open && skills.dirty ? <Status>Unsaved skill rules</Status> : null}
+      {!open && state?.reloadNeeded.storeDir ? <Notice>Reload Pulse to use the new store directory.</Notice> : null}
       {open ? (
         <div id={`${id}-panel`} className="pulse-settings__panel">
-          {state ? <AdvancedBody state={state} save={save} saving={saving} /> : (
+          {state ? <AdvancedBody skills={skills} state={state} save={save} saving={saving} /> : (
             <Status>{loadError ? `Advanced settings could not be loaded: ${loadError}` : "Loading advanced settings…"}</Status>
           )}
         </div>
